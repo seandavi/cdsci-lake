@@ -12,9 +12,10 @@ Two curated tables in a one-to-many relationship:
   ``(pmcid, passage_index)`` → ``documents.pmcid``.
 
 Loaded per-range to bound local disk: download tarball → stream to NDJSON →
-bronze Parquet (``pmcid, record``) → curate both tables → MERGE → delete locals →
-next range. ``pmid``/``doi`` make full text join the rest of the lake (iCite,
-grants, trials).
+bronze Parquet (``pmcid, record``) → curate both tables → delete locals → next
+range. A new release replaces the old one range by range (``mode="replace"``),
+recording each release's articles in ``pmc.release_manifest``. ``pmid``/``doi``
+make full text join the rest of the lake (iCite, grants, trials).
 """
 
 from .ingest import curate, ingest, list_ranges, materialize_raw

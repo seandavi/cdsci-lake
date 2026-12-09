@@ -5,10 +5,14 @@ why) is ADR-0002; write semantics are ADR-0003.
 
 ## Source
 
-- **Bulk:** `https://ftp.ncbi.nlm.nih.gov/pub/wilbur/BioC-PMC/` — 22 tarballs for
-  the `json_unicode` variant (`PMC{range}XXXXX_json_unicode.tar.gz`, ~4.4–7.6 GB
-  each). Each tarball = one BioC **collection** JSON per article (inner files named
-  `.xml` but the content is JSON). ~130 GB compressed, ~6–12M articles.
+- **Bulk:** `https://ftp.ncbi.nlm.nih.gov/pub/wilbur/BioC-PMC/` — 23 tarballs for
+  the `json_unicode` variant as of the October 2026 release
+  (`PMC{range}XXXXX_json_unicode.tar.gz`, ~4.5–7.8 GB each), plus a `sum` file of
+  MD5s. Each tarball = one BioC **collection** JSON per article (inner files named
+  `.xml` but the content is JSON). ~140 GB compressed, ~8.4M articles.
+- **Releases.** The README says the collection is "updated 3 to 4 times a year";
+  each release rebuilds every tarball and may add a range. There is no change
+  list, so a release is loaded as a full replacement (see *Release reloads*).
 - **Incrementals:** `…/RESTful/pmcoa.cgi/BioC_json/{PMCID|PMID}/unicode` — one
   article per call, for PMCIDs newer than the last bulk; MERGE-on-`pmcid` makes
   bulk + API top-ups idempotent.
@@ -29,10 +33,22 @@ collection.documents[0]
 
 `download tarball → stream to gzipped NDJSON → bronze Parquet (pmcid, record) →
 load both silver tables → delete local transients → next range`. The bronze
-Parquet `(pmcid, record)` is the faithful capture; the two silver tables on R2
+Parquet `(pmcid, record)` is a per-range transient: the two silver tables
 (`pmc.documents`, `pmc.passages`) are derived from it in one curate pass — one row
-per article and one row per passage — so nothing local is retained (bounds disk to
+per article and one row per passage — and then it is deleted (bounds disk to
 ~one range). Peak ~15 GB/range; ~12 min/range.
+
+**What is retained.** `pmc.passages` keeps every passage's `text`, `offset` and
+full `infons` JSON, so any passage-level extraction can be re-derived from the
+lake. What is dropped is the collection wrapper and document-level `infons`
+beyond `license`. The tarballs of the *current* release can be re-downloaded;
+older releases are gone from the FTP, so `pmc.release_manifest` records which
+articles (and which tarball, by MD5) each release had. Keep a range's bronze with
+`--keep-raw` when you need it.
+
+Some tarballs list the same article twice (the same member name, same size;
+12–348 per range in October 2026). `tar_to_ndjson` keeps the first copy. That was
+the source of the June 2026 duplicate keys (cdsci-lake#174).
 
 **Bulk uses `append`, not `merge`.** The PMCID ranges are disjoint, so a MERGE's
 whole-table target read (which DuckLake can't prune — `pmcid` is a string and
@@ -42,6 +58,42 @@ reads by the last range (O(n²), and it timed out the first attempt). `mode=appe
 `mode=merge`** (the per-article API fetches scattered PMCIDs that *do* exist) —
 idempotent on `pmcid`. Loads also set a generous HTTP timeout + retries
 (`lake.connect`) so large R2 parquet GETs survive the link.
+
+## Release reloads
+
+`--mode replace --snapshot <release>` (e.g. `2026-10`) loads a new release over
+the current one, one range at a time, each range in **one snapshot**:
+
+1. Download the tarball and check it against the release's `sum` MD5 (a cached
+   tarball from an older release fails and is re-fetched).
+2. Delete from `documents` and `passages` every row whose `pmcid` is in this
+   tarball, plus older-release rows inside the range's numeric PMCID interval
+   (`PMC030XXXXX` = PMC3000000 up to the next range's start). The second part
+   removes articles the new release dropped. Members that fail to parse are
+   logged and their old rows kept; every range must have an MD5 in `sum` before
+   anything is deleted.
+3. Append the tarball's rows with `snapshot_version = <release>`, and record its
+   PMCIDs, range and MD5 in `pmc.release_manifest`.
+4. In a full run, set the `lake_ops.watermark` `(pmc, release:pmc/<release>)` to
+   the range, so re-running resumes after the last finished range (re-running a range is a no-op
+   in effect: its own rows match step 2).
+
+Before the first range, articles of releases not yet in the manifest are recorded
+there (that is how the June 2026 release got its rows). A full run ends with
+`check_release`: no duplicate `pmcid` / `(pmcid, passage_index)` keys and no rows
+of another release; any violation fails the run.
+
+```bash
+CU_OPENALEX_LAKE_BACKEND=postgres uv run python -m cdsci.lake.sources.pmc run \
+    --mode replace --snapshot 2026-10 --passage-batches 4
+```
+
+A delete scans `passages`' `pmcid` / `snapshot_version` columns (~3 min per range
+on local storage). Storage: the outgoing release's files stay on disk until the
+snapshots that can see them are expired. Expiring only `pmc` snapshots does not
+free them, because other schemas' snapshots taken while they were live pin them
+(see `maintenance.py`); they go with the next global `older_than` expiry
+(cdsci-lake#176).
 
 ## Tables
 
@@ -58,6 +110,11 @@ and recomputable as extraction patterns improve (no re-download).
   offset), `section_type` / `passage_type` (from passage `infons`), `text`, and the
   full passage `infons` JSON (nothing passage-level lost). `pmcid` →
   `documents.pmcid`. This is the full-text surface the mining layer reads.
+- **`pmc.release_manifest`** `(pmcid, snapshot_version, source_range, tarball_md5)`
+  — one row per article per release, kept across releases, so "which articles
+  were in the corpus when report X ran" stays answerable after the release's
+  passages are replaced. `source_range`/`tarball_md5` are NULL for 2026-06, which
+  predates the manifest.
 
 ## Planned mining layer (the use cases)
 

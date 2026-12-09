@@ -20,6 +20,13 @@ To retire **one schema** without touching anyone else's history, use
 snapshots whose every change was that schema (:func:`schema_snapshot_ids`, by
 explicit ``versions``), then cleans the now-unreferenced files. That is how the
 broken PMC load is rolled back without disturbing omicidx/openalex time-travel.
+
+⚠️  Schema-scoped expiry frees a data file only if **no retained snapshot** falls
+inside the file's lifetime ``[begin_snapshot, end_snapshot)``. On the shared lake
+other publishers commit constantly, so a file that lived for days is pinned by
+their snapshots and stays on disk until a global ``older_than`` expiry passes its
+end (measured 2026-12-09: all 386 GB of dropped PMC tables were pinned this way;
+cdsci-lake#176). It reclaims quickly-replaced files, not long-lived ones.
 """
 
 from __future__ import annotations
@@ -28,7 +35,6 @@ import re
 
 import duckdb
 
-from .config import Settings, get_settings
 from .connect import LAKE
 from .log import logger
 
@@ -40,35 +46,21 @@ def _bool(value: bool) -> str:
 # --- Per-schema snapshot resolution (the safe, surgical path) ---
 
 
-def _attach_metadata(con: duckdb.DuckDBPyConnection, settings: Settings | None, alias: str) -> str:
-    """Attach the DuckLake **metadata** Postgres DB read-only as ``alias``; return it.
-
-    The catalog metadata (``ducklake_schema`` / ``ducklake_table`` /
-    ``ducklake_snapshot_changes``, in the ``public`` schema) is what maps a change
-    log entry back to a schema — the ``ducklake_*`` functions don't expose dropped
-    tables or schema names. This is the shared Postgres lake only.
-    """
-    s = settings or get_settings()
-    if s.lake_backend != "postgres":
-        raise NotImplementedError("schema-scoped expiry targets the shared postgres lake.")
-    con.execute(
-        f"ATTACH 'dbname={s.lake_pg_dbname} host={s.lake_pg_host} port={s.lake_pg_port} "
-        f"user={s.lake_pg_user}' AS {alias} (TYPE postgres, READ_ONLY);"
-    )
-    return alias
+# DuckLake attaches its own metadata catalog alongside the lake as
+# ``__ducklake_metadata_<lake>`` (Postgres or DuckDB backend alike). Its
+# ``ducklake_schema`` / ``ducklake_table`` / ``ducklake_snapshot_changes`` tables
+# map a change-log entry back to a schema -- the ``ducklake_*`` functions don't
+# expose dropped tables or schema names.
+_MD = f"__ducklake_metadata_{LAKE}"
 
 
-_SCHEMA_TOK = re.compile(r'(?:created|dropped)_schema:"([^"]+)"')
-_TABLE_NAME_TOK = re.compile(r'(?:created|dropped|altered)_table:"([^"]+)"\."[^"]+"')
-_TABLE_ID_TOK = re.compile(r"(?:inserted_into|deleted_from|compacted|altered)_table:(\d+)")
+# One change-log entry: ``key:"schema"``, ``key:"schema"."table"`` or ``key:<id>``.
+# Ids name a schema when the key says so (``dropped_schema:3``), else a table
+# (``inserted_into_table:112``, ``dropped_table:2``, ``inlined_insert:4``, ...).
+_CHANGE_TOK = re.compile(r'(\w+):(?:(\d+)|"([^"]+)")')
 
 
-def schema_snapshot_ids(
-    con: duckdb.DuckDBPyConnection,
-    schema: str,
-    *,
-    settings: Settings | None = None,
-) -> list[int]:
+def schema_snapshot_ids(con: duckdb.DuckDBPyConnection, schema: str) -> list[int]:
     """Snapshot ids whose **every** change belongs to ``schema`` — safe to expire alone.
 
     A snapshot qualifies only when all of its change-log entries name ``schema``
@@ -76,42 +68,36 @@ def schema_snapshot_ids(
     snapshot that also touched another publisher's table is excluded, so expiring
     the returned set can never drop another schema's time-travel. Ids ascending.
     """
-    alias = "_md"
-    self_attached = alias not in {r[0] for r in con.execute("PRAGMA database_list").fetchall()}
-    if self_attached:
-        _attach_metadata(con, settings, alias)
-    try:
-        schema_id = con.execute(
-            f"SELECT schema_id FROM {alias}.public.ducklake_schema WHERE schema_name = ?",
-            [schema],
-        ).fetchone()
-        if schema_id is None:
-            return []
-        table_ids = {
-            r[0]
-            for r in con.execute(
-                f"SELECT table_id FROM {alias}.public.ducklake_table WHERE schema_id = ?",
-                [schema_id[0]],
-            ).fetchall()
-        }
-        rows = con.execute(
-            f"SELECT snapshot_id, changes_made FROM {alias}.public.ducklake_snapshot_changes "
-            "ORDER BY snapshot_id"
-        ).fetchall()
-    finally:
-        if self_attached:
-            con.execute(f"DETACH {alias};")
+    # Every schema_id that ever carried this name: a schema dropped and recreated
+    # (pmc was, twice) gets a new id each time, and its old tables still pin files.
+    owned = con.execute(
+        f"SELECT s.schema_id, t.table_id FROM {_MD}.ducklake_schema s "
+        f"LEFT JOIN {_MD}.ducklake_table t USING (schema_id) WHERE s.schema_name = ?",
+        [schema],
+    ).fetchall()
+    schema_ids = {r[0] for r in owned}
+    table_ids = {r[1] for r in owned if r[1] is not None}
+    rows = con.execute(
+        f"SELECT snapshot_id, changes_made FROM {_MD}.ducklake_snapshot_changes "
+        "ORDER BY snapshot_id"
+    ).fetchall()
 
     out: list[int] = []
     for snap, changes in rows:
-        text = changes or ""
-        schemas = set(_SCHEMA_TOK.findall(text))
-        names = set(_TABLE_NAME_TOK.findall(text))
-        ids = {int(x) for x in _TABLE_ID_TOK.findall(text)}
-        touches = (schema in schemas) or (schema in names) or bool(ids & table_ids)
+        names: set[str] = set()
+        s_ids: set[int] = set()
+        t_ids: set[int] = set()
+        for key, num, name in _CHANGE_TOK.findall(changes or ""):
+            if name:
+                names.add(name)  # a schema name, or the schema part of "s"."t"
+            elif "schema" in key:
+                s_ids.add(int(num))
+            else:
+                t_ids.add(int(num))
+        touches = schema in names or bool(s_ids & schema_ids) or bool(t_ids & table_ids)
         if not touches:
             continue
-        other = (schemas - {schema}) or (names - {schema}) or (ids - table_ids)
+        other = [*(names - {schema}), *(s_ids - schema_ids), *(t_ids - table_ids)]
         if other:
             logger.warning(
                 "snapshot {} touches {} AND others {} — not expiring", snap, schema, other
@@ -194,6 +180,33 @@ def cleanup_files(
     return rows
 
 
+def delete_orphaned_files(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    older_than: str | None = None,
+    dry_run: bool = True,
+) -> list[tuple]:
+    """Delete files under the data path that **no** snapshot ever referenced.
+
+    :func:`cleanup_files` only removes files DuckLake scheduled for deletion; a file
+    from a crashed or rolled-back write was never registered, so only this finds it.
+
+    ⚠️  A file an open transaction has written but not yet committed looks
+    orphaned too, and deleting it corrupts that commit. Run this only when no
+    writer is active on the lake. ``older_than`` (default: seven days ago) is a
+    second guard: it spares anything a plausible open transaction could own.
+    """
+    cutoff = f"TIMESTAMP '{older_than}'" if older_than else "now() - INTERVAL 7 DAY"
+    rows = con.execute(
+        f"CALL ducklake_delete_orphaned_files('{LAKE}', older_than => {cutoff}, "
+        f"dry_run => {_bool(dry_run)})"
+    ).fetchall()
+    logger.info(
+        "delete_orphaned_files: {} file(s) {}", len(rows), "previewed" if dry_run else "deleted"
+    )
+    return rows
+
+
 def compact(con: duckdb.DuckDBPyConnection) -> list[tuple]:
     """Merge adjacent small data files into fewer larger ones (compaction)."""
     logger.info("compacting adjacent files in {}", LAKE)
@@ -206,7 +219,6 @@ def purge_schema(
     con: duckdb.DuckDBPyConnection,
     schema: str,
     *,
-    settings: Settings | None = None,
     dry_run: bool = True,
 ) -> dict:
     """Retire one schema fully: drop it, expire **only its** snapshots, clean its files.
@@ -218,7 +230,7 @@ def purge_schema(
     are never in the expire set. ``dry_run`` previews the snapshot set and the file
     cleanup without dropping or expiring anything.
     """
-    ids = schema_snapshot_ids(con, schema, settings=settings)
+    ids = schema_snapshot_ids(con, schema)
     logger.info(
         "purge_schema {}: {} data-bearing snapshot(s) resolved{}",
         schema, len(ids), f" ({min(ids)}…{max(ids)})" if ids else "",

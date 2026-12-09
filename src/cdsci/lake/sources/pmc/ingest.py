@@ -8,7 +8,7 @@ files are named ``.xml`` but the content is JSON). The whole json-unicode set is
 Per range (medallion, ADR-0012):
 1. **download** the tarball.
 2. **stream → NDJSON** (Python ``tarfile``; one compact collection per line).
-3. **materialize** a bronze Parquet ``(pmcid, record)`` — the faithful capture.
+3. **materialize** a bronze Parquet ``(pmcid, record)`` (a per-range transient).
 4. **curate** two normalized silver tables from it, both keyed off ``pmcid``:
    * ``pmc.documents`` — one row per article (pmid/doi/license/title/n_passages).
    * ``pmc.passages`` — one row per BioC passage (the full text, exploded out of
@@ -17,17 +17,20 @@ Per range (medallion, ADR-0012):
      table that carried the whole BioC ``record`` as a nested blob.
 Then delete the local tarball + NDJSON and move to the next range.
 
-Incrementals use the per-article REST API (``biocpmc_api``) for PMCIDs newer than
-the last bulk; the same MERGE-on-pmcid makes bulk and API top-ups idempotent.
+A new BioC-PMC release is loaded with ``mode="replace"`` (:func:`replace_range`):
+each range replaces its articles in one snapshot and is recorded in
+``pmc.release_manifest``. See ``docs/design/pmc.md`` for the procedure.
 """
 
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import re
 import tarfile
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import duckdb
@@ -41,6 +44,9 @@ from ...log import logger
 
 _DOCUMENTS = "documents"
 _PASSAGES = "passages"
+_MANIFEST = "release_manifest"
+_RANGE = re.compile(r"PMC(\d+)XXXXX_")
+_PMC_NUM = "TRY_CAST(substr(pmcid, 4) AS BIGINT)"  # 'PMC1790863' -> 1790863
 _DOC = "$.documents[0]"
 _P0 = f"{_DOC}.passages[0]"
 
@@ -66,14 +72,21 @@ def download_range(filename: str, settings: Settings | None = None) -> Path:
     return path
 
 
-def tar_to_ndjson(tar_path: Path, ndjson_path: Path) -> int:
+def tar_to_ndjson(
+    tar_path: Path, ndjson_path: Path, *, unparsed: list[str] | None = None
+) -> int:
     """Stream a BioC tarball → gzipped NDJSON (one compact BioC collection per line).
 
     Gzip keeps the transient extract ~4 GB/range instead of ~20 GB; DuckDB reads
-    ``.ndjson.gz`` directly.
+    ``.ndjson.gz`` directly. A member that isn't valid JSON or has no document id
+    is skipped rather than aborting the range; pass ``unparsed`` to collect those
+    members' names (``PMC123.xml``) so a replace can keep the old copy of them.
+    Some tarballs list a member twice; the first copy of each PMCID wins.
     """
     n = 0
     skipped = 0
+    dupes = 0
+    seen: set[str] = set()
     opener = gzip.open if str(ndjson_path).endswith(".gz") else open
     with tarfile.open(tar_path, "r:gz") as tf, opener(ndjson_path, "wt") as out:
         for member in tf:
@@ -84,12 +97,22 @@ def tar_to_ndjson(tar_path: Path, ndjson_path: Path) -> int:
                 continue
             try:
                 obj = json.loads(fh.read())
-            except (ValueError, UnicodeDecodeError):
+                pmcid = obj["documents"][0]["id"]
+                if not isinstance(pmcid, str) or not pmcid:
+                    raise ValueError("no document id")
+            except (ValueError, UnicodeDecodeError, KeyError, IndexError, TypeError):
                 skipped += 1
-                continue  # skip a malformed file rather than abort the range
+                if unparsed is not None:
+                    unparsed.append(Path(member.name).name)
+                continue
+            if pmcid in seen:
+                dupes += 1
+                continue
+            seen.add(pmcid)
             out.write(json.dumps(obj, separators=(",", ":")) + "\n")
             n += 1
-    _log.info("streamed {} → {} articles ({} malformed skipped)", tar_path.name, n, skipped)
+    _log.info("streamed {} → {} articles ({} malformed, {} duplicate pmcids skipped)",
+              tar_path.name, n, skipped, dupes)
     return n
 
 
@@ -183,6 +206,13 @@ def _passages_sql(
     """
 
 
+def _ensure_table(con: duckdb.DuckDBPyConnection, target: str, source_sql: str) -> None:
+    """Create ``target`` (and its schema) with ``source_sql``'s columns if absent."""
+    catalog, schema, _ = target.split(".")
+    con.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema};")
+    con.execute(f"CREATE TABLE IF NOT EXISTS {target} AS SELECT * FROM ({source_sql}) WHERE false;")
+
+
 def _load(
     con: duckdb.DuckDBPyConnection,
     target: str,
@@ -203,9 +233,7 @@ def _load(
         return upsert(con, target, source_sql, key, exclude_change_cols=["snapshot_version"])
     if mode != "append":
         raise ValueError(f"mode must be 'merge' or 'append', got {mode!r}")
-    catalog, schema, _ = target.split(".")
-    con.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema};")
-    con.execute(f"CREATE TABLE IF NOT EXISTS {target} AS SELECT * FROM ({source_sql}) WHERE false;")
+    _ensure_table(con, target, source_sql)
     return con.execute(f"INSERT INTO {target} SELECT * FROM ({source_sql});").fetchone()[0]
 
 
@@ -271,6 +299,211 @@ def curate(
     return {"documents": documents, "passages": passages}
 
 
+# --- Release reloads (mode="replace", cdsci-lake#175) ---
+
+
+def range_bounds(filename: str, all_ranges: list[str]) -> tuple[int, int | None]:
+    """The numeric PMCID interval ``[lo, hi)`` a range tarball is named for.
+
+    ``PMC030XXXXX`` starts at PMC3000000 and ends where the next listed range
+    starts; the last range is open-ended. The tarballs don't respect these bounds
+    exactly (some PMCIDs ship in two tarballs), which is why :func:`replace_range`
+    also deletes by the PMCIDs actually present.
+    """
+    def start(name: str) -> int:
+        m = _RANGE.search(name)
+        if m is None:
+            raise ValueError(f"not a BioC-PMC range tarball: {name!r}")
+        return int(m.group(1)) * 100_000
+
+    lo = start(filename)
+    later = sorted(x for x in map(start, all_ranges) if x > lo)
+    return lo, (later[0] if later else None)
+
+
+def release_md5s(settings: Settings | None = None) -> dict[str, str]:
+    """``{tarball: md5}`` from the FTP's ``sum`` file (the release's only manifest)."""
+    s = settings or get_settings()
+    text = httpx.get(s.biocpmc_ftp + "sum", timeout=60, follow_redirects=True).text
+    return {name: md5 for md5, name in (ln.split() for ln in text.splitlines() if ln.strip())}
+
+
+def _md5(path: Path) -> str:
+    h = hashlib.md5()  # noqa: S324 -- integrity check against the publisher's MD5, not security
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fetch_verified(filename: str, md5: str | None, settings: Settings) -> Path:
+    """Download a range tarball and check it against the release MD5.
+
+    A cached tarball from an earlier release (or a torn download) fails the check,
+    is deleted, and is fetched once more; a second mismatch aborts the range.
+    """
+    for _ in range(2):
+        tar = download_range(filename, settings)
+        if md5 is None or _md5(tar) == md5:
+            return tar
+        _log.warning("{} does not match the release MD5 {}; re-downloading", filename, md5)
+        tar.unlink()
+    raise RuntimeError(f"{filename}: MD5 mismatch after re-download")
+
+
+@contextmanager
+def _one_snapshot(
+    con: duckdb.DuckDBPyConnection, run: ops.Run | None, op: str
+) -> Iterator[None]:
+    """One transaction = one snapshot: attributed under ``run``, plain otherwise."""
+    if run is not None:
+        with run.attribute(op):
+            yield
+        return
+    con.execute("BEGIN;")
+    try:
+        yield
+    except BaseException:
+        con.execute("ROLLBACK;")
+        raise
+    con.execute("COMMIT;")
+
+
+_MANIFEST_SQL = """
+    SELECT CAST(NULL AS VARCHAR) AS pmcid, CAST(NULL AS VARCHAR) AS snapshot_version,
+           CAST(NULL AS VARCHAR) AS source_range, CAST(NULL AS VARCHAR) AS tarball_md5
+"""
+
+
+def _table_exists(con: duckdb.DuckDBPyConnection, schema: str, table: str) -> bool:
+    return con.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_catalog = ? AND table_schema = ? AND table_name = ?",
+        [LAKE, schema, table],
+    ).fetchone() is not None
+
+
+def record_prior_releases(
+    con: duckdb.DuckDBPyConnection, *, schema: str = "pmc", run: ops.Run | None = None
+) -> int:
+    """Add each release still in ``documents`` but not yet in the manifest.
+
+    Run before a reload replaces it, so the outgoing release's article list
+    survives in ``release_manifest`` (``source_range``/``tarball_md5`` unknown for
+    a release loaded before the manifest existed). Returns the rows added.
+    """
+    if not _table_exists(con, schema, _DOCUMENTS):
+        return 0
+    docs, manifest = f"{LAKE}.{schema}.{_DOCUMENTS}", f"{LAKE}.{schema}.{_MANIFEST}"
+    _ensure_table(con, manifest, _MANIFEST_SQL)
+    missing = f"""
+        snapshot_version NOT IN (
+            SELECT DISTINCT snapshot_version FROM {manifest} WHERE snapshot_version IS NOT NULL
+        )
+    """
+    if not con.execute(f"SELECT count(*) FROM {docs} WHERE {missing}").fetchone()[0]:
+        return 0
+    with _one_snapshot(con, run, "release_manifest.backfill"):
+        n = con.execute(
+            f"INSERT INTO {manifest} SELECT DISTINCT pmcid, snapshot_version, NULL, NULL "
+            f"FROM {docs} WHERE {missing}"
+        ).fetchone()[0]
+    _log.info("release_manifest: recorded {:,} articles of releases loaded before it", n)
+    return n
+
+
+def replace_range(
+    con: duckdb.DuckDBPyConnection,
+    raw_parquet: Path | str,
+    *,
+    release: str,
+    range_name: str,
+    bounds: tuple[int, int | None],
+    md5: str | None = None,
+    keep: list[str] | None = None,
+    schema: str = "pmc",
+    passage_batches: int = 1,
+    run: ops.Run | None = None,
+) -> dict:
+    """Replace one range's articles with ``release``'s copy, in one snapshot.
+
+    Deletes from ``documents`` + ``passages`` every row that is either
+    (a) a PMCID present in this tarball, whichever range or release loaded it, or
+    (b) an older release's row inside this range's PMCID interval ``bounds``
+    (articles the new release dropped); then appends the tarball's rows tagged
+    ``snapshot_version=release`` and records them in ``release_manifest``.
+
+    (a) also removes PMCIDs an earlier range of the same release shipped, so the
+    last range to carry a PMCID wins and the key stays unique (cdsci-lake#174).
+    Re-running a range is a no-op in effect: its own earlier rows match (a).
+
+    ``keep`` lists PMCIDs the tarball carries but that could not be parsed: their
+    old rows survive (b), so a corrupt member never turns into a silent deletion.
+    """
+    src = csv_source(str(raw_parquet))
+    rel = _sql_str(release)
+    lo, hi = bounds
+    in_range = f"{_PMC_NUM} >= {int(lo)}" + (f" AND {_PMC_NUM} < {int(hi)}" if hi else "")
+    if keep:
+        in_range += f" AND pmcid NOT IN ({', '.join(_sql_str(p) for p in keep)})"
+    stale = (
+        f"pmcid IN (SELECT pmcid FROM _pmc_new) "
+        f"OR (snapshot_version <> {rel} AND {in_range})"
+    )
+    docs, passages, manifest = (
+        f"{LAKE}.{schema}.{t}" for t in (_DOCUMENTS, _PASSAGES, _MANIFEST)
+    )
+    # Temp table before BEGIN: a transaction may write to one database only.
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE _pmc_new AS "
+        f"SELECT DISTINCT pmcid FROM read_parquet({src}) WHERE pmcid IS NOT NULL"
+    )
+    with _one_snapshot(con, run, f"replace {range_name}"):
+        _ensure_table(con, docs, _documents_sql(src, release, None))
+        _ensure_table(con, passages, _passages_sql(src, release, None))
+        _ensure_table(con, manifest, _MANIFEST_SQL)
+        removed_docs = con.execute(f"DELETE FROM {docs} WHERE {stale}").fetchone()[0]
+        removed_passages = con.execute(f"DELETE FROM {passages} WHERE {stale}").fetchone()[0]
+        con.execute(
+            f"DELETE FROM {manifest} WHERE snapshot_version = {rel} "
+            "AND (source_range = ? OR pmcid IN (SELECT pmcid FROM _pmc_new))",
+            [range_name],
+        )
+        counts = curate(con, raw_parquet, schema=schema, snapshot=release, mode="append",
+                        passage_batches=passage_batches, run=run)
+        con.execute(
+            f"INSERT INTO {manifest} SELECT pmcid, {rel}, ?, ? FROM _pmc_new",
+            [range_name, md5],
+        )
+    con.execute("DROP TABLE _pmc_new;")
+    _log.info("replaced {}: -{:,}/+{:,} documents, -{:,}/+{:,} passages",
+              range_name, removed_docs, counts["documents"], removed_passages, counts["passages"])
+    return {**counts, "removed_documents": removed_docs, "removed_passages": removed_passages}
+
+
+def check_release(con: duckdb.DuckDBPyConnection, release: str, *, schema: str = "pmc") -> dict:
+    """Post-reload invariants; every count must be 0.
+
+    Key uniqueness of ``documents`` (``pmcid``) and ``passages``
+    (``pmcid, passage_index``), and no rows left from another release.
+    """
+    docs, passages = f"{LAKE}.{schema}.{_DOCUMENTS}", f"{LAKE}.{schema}.{_PASSAGES}"
+    rel = _sql_str(release)
+    dup = "SELECT count(*) FROM (SELECT 1 FROM {t} GROUP BY {k} HAVING count(*) > 1)"
+    return {
+        "duplicate_documents": con.execute(dup.format(t=docs, k="pmcid")).fetchone()[0],
+        "duplicate_passages": con.execute(
+            dup.format(t=passages, k="pmcid, passage_index")
+        ).fetchone()[0],
+        "stale_documents": con.execute(
+            f"SELECT count(*) FROM {docs} WHERE snapshot_version IS DISTINCT FROM {rel}"
+        ).fetchone()[0],
+        "stale_passages": con.execute(
+            f"SELECT count(*) FROM {passages} WHERE snapshot_version IS DISTINCT FROM {rel}"
+        ).fetchone()[0],
+    }
+
+
 def ingest(
     *,
     ranges: list[str] | None = None,
@@ -286,13 +519,24 @@ def ingest(
     """Load BioC-PMC into ``pmc.documents`` + ``pmc.passages``, one range at a time.
 
     ``ranges`` selects tarball filenames (default: all json-unicode ranges).
-    ``mode`` is ``"append"`` for the initial disjoint-range bulk (no target reads)
-    or ``"merge"`` for incrementals. ``file`` loads a single local NDJSON/Parquet.
-    Local transients are deleted after each range unless ``keep_raw``. Rows are
-    summed per range and per table — no final whole-table ``count(*)`` (which would
-    re-read the growing tables from R2).
+    ``mode``:
+
+    * ``"replace"`` -- load a new BioC-PMC **release** (``snapshot`` = its label,
+      e.g. ``2026-10``): each range replaces its articles in one snapshot
+      (:func:`replace_range`). Tarballs are checked against the FTP ``sum`` MD5s;
+      a full run records progress in the ``release:<schema>/<snapshot>``
+      watermark, so re-running it resumes after the last finished range. A full run (no ``ranges``) ends with
+      :func:`check_release` and fails if any invariant is violated.
+    * ``"append"`` -- the initial disjoint-range bulk (no target reads).
+    * ``"merge"`` -- MERGE-upsert, for incrementals.
+
+    ``file`` loads a single local NDJSON/Parquet (append/merge only). Local
+    transients are deleted after each range unless ``keep_raw``.
     """
     s = settings or get_settings()
+    replace = mode == "replace"
+    if replace and (file or snapshot == "bulk"):
+        raise ValueError("mode='replace' needs ranges (not file=) and a release snapshot label")
     con = lake_connect(s)
     summary: dict = {
         "schema": f"{LAKE}.{schema}",
@@ -311,17 +555,47 @@ def ingest(
                 summary["passages"] += counts["passages"]
                 summary["ranges"].append(Path(file).name)
             else:
-                todo = ranges if ranges is not None else list_ranges(s)
+                available = list_ranges(s)
+                todo = ranges if ranges is not None else available
+                mark = f"release:{schema}/{snapshot}"
+                md5s: dict[str, str] = {}
+                if replace:
+                    md5s = release_md5s(s)
+                    unverifiable = [f for f in todo if f not in md5s]
+                    if unverifiable:
+                        raise RuntimeError(f"no release MD5 in the FTP sum file for {unverifiable}")
+                    record_prior_releases(con, schema=schema, run=r)
+                    done = ops.get_watermark(con, "pmc", mark)
+                    if ranges is None and done:
+                        todo = [f for f in todo if f > done]
+                        _log.info("resuming {} after {} ({} ranges left)", snapshot, done, len(todo))
                 _log.info("loading {} range(s) into {}.{} (mode={}, passage_batches={})",
                           len(todo), LAKE, schema, mode, passage_batches)
                 for idx, filename in enumerate(todo, 1):
                     _log.info("=== range {}/{}: {} ===", idx, len(todo), filename)
-                    tar = download_range(filename, s)
+                    tar = (_fetch_verified(filename, md5s[filename], s) if replace
+                           else download_range(filename, s))
                     ndjson = raw_dir("pmc", s) / (filename.replace(".tar.gz", ".ndjson.gz"))
-                    n_files = tar_to_ndjson(tar, ndjson)
+                    unparsed: list[str] = []
+                    n_files = tar_to_ndjson(tar, ndjson, unparsed=unparsed)
                     raw = materialize_raw(con, ndjson)
-                    counts = curate(con, raw, schema=schema, snapshot=snapshot, limit=limit,
-                                    mode=mode, passage_batches=passage_batches, run=r)
+                    if replace:
+                        keep = [m.removesuffix(".xml") for m in unparsed]
+                        if any(not re.fullmatch(r"PMC\d+", k) for k in keep):
+                            raise RuntimeError(f"{filename}: unparsed members {unparsed} don't "
+                                               "name a PMCID; can't tell which rows to keep")
+                        counts = replace_range(
+                            con, raw, release=snapshot, range_name=filename,
+                            bounds=range_bounds(filename, available), md5=md5s[filename],
+                            keep=keep, schema=schema, passage_batches=passage_batches, run=r,
+                        )
+                        if ranges is None:
+                            # Only a full run walks the ranges in order, so only it may
+                            # advance the resume cursor (a subset would skip the gaps).
+                            ops.set_watermark(con, "pmc", mark, filename, run_id=r.run_id)
+                    else:
+                        counts = curate(con, raw, schema=schema, snapshot=snapshot, limit=limit,
+                                        mode=mode, passage_batches=passage_batches, run=r)
                     summary["documents"] += counts["documents"]
                     summary["passages"] += counts["passages"]
                     summary["ranges"].append({"file": filename, "articles": n_files, **counts})
@@ -332,12 +606,23 @@ def ingest(
                         summary["documents"], summary["passages"],
                     )
                     if not keep_raw:
-                        # The silver tables on R2 are the faithful copy, so the local
-                        # tarball / NDJSON / bronze Parquet are all transient — delete
-                        # them per range so disk stays ~one range, not 22 × 7 GB.
+                        # The tarball is re-downloadable for the current release and
+                        # pmc.passages keeps every passage's text + infons, so the
+                        # local tarball / NDJSON / bronze Parquet are transient --
+                        # delete per range so disk stays ~one range, not 23 x 7 GB.
                         tar.unlink(missing_ok=True)
                         ndjson.unlink(missing_ok=True)
                         raw.unlink(missing_ok=True)
+                if replace and ranges is None:
+                    checks = check_release(con, snapshot, schema=schema)
+                    summary["checks"] = checks
+                    if any(checks.values()):
+                        raise RuntimeError(f"pmc release {snapshot} failed its checks: {checks}")
+                    _log.success("release {} passes its checks: {}", snapshot, checks)
+            for table in (_DOCUMENTS, _PASSAGES) + ((_MANIFEST,) if replace else ()):
+                ops.register_asset(con, ref=f"{LAKE}.{schema}.{table}", writer=r.writer,
+                                   asset_type="lake_table", name=f"{schema}.{table}",
+                                   current_version=snapshot)
             r.rows = summary["documents"] + summary["passages"]
     finally:
         con.close()
