@@ -79,6 +79,24 @@ def cleanup_cmd(
     typer.echo(f"{'would delete' if dry_run else 'deleted'} {len(rows)} file(s)")
 
 
+@app.command("orphans")
+def orphans_cmd(
+    older_than: str = typer.Option(
+        None, "--older-than", help="Only files older than this timestamp (default: 1 day ago)."
+    ),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run", help="Preview vs. execute."),
+) -> None:
+    """Delete files under the data path that no snapshot ever referenced."""
+    con = lake_connect()
+    try:
+        rows = maintenance.delete_orphaned_files(con, older_than=older_than, dry_run=dry_run)
+    finally:
+        con.close()
+    for r in rows[:50]:
+        typer.echo(f"  {r[0]}")
+    typer.echo(f"{'would delete' if dry_run else 'deleted'} {len(rows)} orphaned file(s)")
+
+
 @app.command("vacuum")
 def vacuum_cmd(
     older_than: str = typer.Option(

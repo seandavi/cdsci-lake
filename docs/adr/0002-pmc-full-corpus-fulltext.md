@@ -75,3 +75,16 @@ PMIDs would miss the bulk of accessions, software, and CFDE references.
   `documents` → `passages` makes passages first-class rows for FTS/mining.
 - **Live-scrape / API for the bulk.** The bulk FTP exists and is far cheaper than
   ~6–12M API calls; API is for incrementals only.
+
+## Amendment 2026-12-09: bronze retention and releases (cdsci-lake#175, #177)
+
+The bronze `(pmcid, record)` Parquet is **not** retained: the loader has deleted
+it after each range since the first bulk, and this amendment makes that the
+decision. `pmc.passages` keeps every passage's text, offset and full `infons`, so
+passage-level re-mining needs no re-fetch. Document-level `infons` beyond `license`
+and the collection wrapper are dropped. The current release's tarballs can be
+re-downloaded; earlier releases cannot, so `pmc.release_manifest` records each
+release's article list with the tarball MD5 from the FTP `sum` file. New releases
+replace the old one range by range (`mode=replace`; `docs/design/pmc.md`), not
+MERGE.
+
