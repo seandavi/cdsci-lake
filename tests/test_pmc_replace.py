@@ -113,3 +113,28 @@ def test_replace_release(tmp_path: Path):
         ]
     finally:
         con.close()
+
+
+def test_replace_keeps_unparsed_members(tmp_path: Path):
+    """A member the new tarball carries but that fails to parse keeps its old row."""
+    line = _lines()["PMC13900"].encode()
+    tar = tmp_path / "t.tar.gz"
+    with tarfile.open(tar, "w:gz") as tf:
+        for name, body in (("PMC13900.xml", line), ("PMC1790863.xml", b"{not json")):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tf.addfile(info, io.BytesIO(body))
+    unparsed: list[str] = []
+    assert tar_to_ndjson(tar, tmp_path / "t.ndjson", unparsed=unparsed) == 1
+    assert unparsed == ["PMC1790863.xml"]
+
+    con = lake_connect(Settings(storage_base_uri=f"file://{tmp_path}"))
+    try:
+        pmc.curate(con, _bronze(con, tmp_path, "old", ["PMC1790863", "PMC13900"]),
+                   snapshot="r1", mode="append")
+        new = pmc.materialize_raw(con, tmp_path / "t.ndjson")
+        replace_range(con, new, release="r2", range_name=R0,
+                      bounds=range_bounds(R0, ALL), keep=["PMC1790863"])
+        assert _keys(con, "documents") == [("PMC13900", "r2", 1), ("PMC1790863", "r1", 1)]
+    finally:
+        con.close()

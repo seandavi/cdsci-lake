@@ -72,11 +72,16 @@ def download_range(filename: str, settings: Settings | None = None) -> Path:
     return path
 
 
-def tar_to_ndjson(tar_path: Path, ndjson_path: Path) -> int:
+def tar_to_ndjson(
+    tar_path: Path, ndjson_path: Path, *, unparsed: list[str] | None = None
+) -> int:
     """Stream a BioC tarball → gzipped NDJSON (one compact BioC collection per line).
 
     Gzip keeps the transient extract ~4 GB/range instead of ~20 GB; DuckDB reads
-    ``.ndjson.gz`` directly.
+    ``.ndjson.gz`` directly. A member that isn't valid JSON or has no document id
+    is skipped rather than aborting the range; pass ``unparsed`` to collect those
+    members' names (``PMC123.xml``) so a replace can keep the old copy of them.
+    Some tarballs list a member twice; the first copy of each PMCID wins.
     """
     n = 0
     skipped = 0
@@ -92,18 +97,18 @@ def tar_to_ndjson(tar_path: Path, ndjson_path: Path) -> int:
                 continue
             try:
                 obj = json.loads(fh.read())
-            except (ValueError, UnicodeDecodeError):
-                skipped += 1
-                continue  # skip a malformed file rather than abort the range
-            try:
                 pmcid = obj["documents"][0]["id"]
-            except (KeyError, IndexError, TypeError):
-                pmcid = None
-            if pmcid is not None:
-                if pmcid in seen:
-                    dupes += 1
-                    continue  # one row per pmcid; the first copy in the tarball wins
-                seen.add(pmcid)
+                if not isinstance(pmcid, str) or not pmcid:
+                    raise ValueError("no document id")
+            except (ValueError, UnicodeDecodeError, KeyError, IndexError, TypeError):
+                skipped += 1
+                if unparsed is not None:
+                    unparsed.append(Path(member.name).name)
+                continue
+            if pmcid in seen:
+                dupes += 1
+                continue
+            seen.add(pmcid)
             out.write(json.dumps(obj, separators=(",", ":")) + "\n")
             n += 1
     _log.info("streamed {} → {} articles ({} malformed, {} duplicate pmcids skipped)",
@@ -415,6 +420,7 @@ def replace_range(
     range_name: str,
     bounds: tuple[int, int | None],
     md5: str | None = None,
+    keep: list[str] | None = None,
     schema: str = "pmc",
     passage_batches: int = 1,
     run: ops.Run | None = None,
@@ -430,11 +436,16 @@ def replace_range(
     (a) also removes PMCIDs an earlier range of the same release shipped, so the
     last range to carry a PMCID wins and the key stays unique (cdsci-lake#174).
     Re-running a range is a no-op in effect: its own earlier rows match (a).
+
+    ``keep`` lists PMCIDs the tarball carries but that could not be parsed: their
+    old rows survive (b), so a corrupt member never turns into a silent deletion.
     """
     src = csv_source(str(raw_parquet))
     rel = _sql_str(release)
     lo, hi = bounds
     in_range = f"{_PMC_NUM} >= {int(lo)}" + (f" AND {_PMC_NUM} < {int(hi)}" if hi else "")
+    if keep:
+        in_range += f" AND pmcid NOT IN ({', '.join(_sql_str(p) for p in keep)})"
     stale = (
         f"pmcid IN (SELECT pmcid FROM _pmc_new) "
         f"OR (snapshot_version <> {rel} AND {in_range})"
@@ -513,8 +524,8 @@ def ingest(
     * ``"replace"`` -- load a new BioC-PMC **release** (``snapshot`` = its label,
       e.g. ``2026-10``): each range replaces its articles in one snapshot
       (:func:`replace_range`). Tarballs are checked against the FTP ``sum`` MD5s;
-      progress is the ``release:<snapshot>`` watermark, so a re-run resumes after
-      the last finished range. A full run (no ``ranges``) ends with
+      a full run records progress in the ``release:<schema>/<snapshot>``
+      watermark, so re-running it resumes after the last finished range. A full run (no ``ranges``) ends with
       :func:`check_release` and fails if any invariant is violated.
     * ``"append"`` -- the initial disjoint-range bulk (no target reads).
     * ``"merge"`` -- MERGE-upsert, for incrementals.
@@ -546,10 +557,13 @@ def ingest(
             else:
                 available = list_ranges(s)
                 todo = ranges if ranges is not None else available
-                mark = f"release:{snapshot}"
+                mark = f"release:{schema}/{snapshot}"
                 md5s: dict[str, str] = {}
                 if replace:
                     md5s = release_md5s(s)
+                    unverifiable = [f for f in todo if f not in md5s]
+                    if unverifiable:
+                        raise RuntimeError(f"no release MD5 in the FTP sum file for {unverifiable}")
                     record_prior_releases(con, schema=schema, run=r)
                     done = ops.get_watermark(con, "pmc", mark)
                     if ranges is None and done:
@@ -559,20 +573,26 @@ def ingest(
                           len(todo), LAKE, schema, mode, passage_batches)
                 for idx, filename in enumerate(todo, 1):
                     _log.info("=== range {}/{}: {} ===", idx, len(todo), filename)
-                    tar = (_fetch_verified(filename, md5s.get(filename), s) if replace
+                    tar = (_fetch_verified(filename, md5s[filename], s) if replace
                            else download_range(filename, s))
                     ndjson = raw_dir("pmc", s) / (filename.replace(".tar.gz", ".ndjson.gz"))
-                    n_files = tar_to_ndjson(tar, ndjson)
+                    unparsed: list[str] = []
+                    n_files = tar_to_ndjson(tar, ndjson, unparsed=unparsed)
                     raw = materialize_raw(con, ndjson)
                     if replace:
+                        keep = [m.removesuffix(".xml") for m in unparsed]
+                        if any(not re.fullmatch(r"PMC\d+", k) for k in keep):
+                            raise RuntimeError(f"{filename}: unparsed members {unparsed} don't "
+                                               "name a PMCID; can't tell which rows to keep")
                         counts = replace_range(
                             con, raw, release=snapshot, range_name=filename,
-                            bounds=range_bounds(filename, available), md5=md5s.get(filename),
-                            schema=schema, passage_batches=passage_batches, run=r,
+                            bounds=range_bounds(filename, available), md5=md5s[filename],
+                            keep=keep, schema=schema, passage_batches=passage_batches, run=r,
                         )
-                        done = ops.get_watermark(con, "pmc", mark)
-                        ops.set_watermark(con, "pmc", mark, max(filter(None, [done, filename])),
-                                          run_id=r.run_id)
+                        if ranges is None:
+                            # Only a full run walks the ranges in order, so only it may
+                            # advance the resume cursor (a subset would skip the gaps).
+                            ops.set_watermark(con, "pmc", mark, filename, run_id=r.run_id)
                     else:
                         counts = curate(con, raw, schema=schema, snapshot=snapshot, limit=limit,
                                         mode=mode, passage_batches=passage_batches, run=r)

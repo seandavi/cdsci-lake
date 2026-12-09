@@ -69,11 +69,13 @@ the current one, one range at a time, each range in **one snapshot**:
 2. Delete from `documents` and `passages` every row whose `pmcid` is in this
    tarball, plus older-release rows inside the range's numeric PMCID interval
    (`PMC030XXXXX` = PMC3000000 up to the next range's start). The second part
-   removes articles the new release dropped.
+   removes articles the new release dropped. Members that fail to parse are
+   logged and their old rows kept; every range must have an MD5 in `sum` before
+   anything is deleted.
 3. Append the tarball's rows with `snapshot_version = <release>`, and record its
    PMCIDs, range and MD5 in `pmc.release_manifest`.
-4. Set the `lake_ops.watermark` `(pmc, release:<release>)` to the range, so a
-   re-run resumes after the last finished range (re-running a range is a no-op
+4. In a full run, set the `lake_ops.watermark` `(pmc, release:pmc/<release>)` to
+   the range, so re-running resumes after the last finished range (re-running a range is a no-op
    in effect: its own rows match step 2).
 
 Before the first range, articles of releases not yet in the manifest are recorded

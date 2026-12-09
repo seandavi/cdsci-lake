@@ -82,11 +82,11 @@ def cleanup_cmd(
 @app.command("orphans")
 def orphans_cmd(
     older_than: str = typer.Option(
-        None, "--older-than", help="Only files older than this timestamp (default: 1 day ago)."
+        None, "--older-than", help="Only files older than this timestamp (default: 7 days ago)."
     ),
     dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run", help="Preview vs. execute."),
 ) -> None:
-    """Delete files under the data path that no snapshot ever referenced."""
+    """Delete files no snapshot ever referenced. Run only while no writer is active."""
     con = lake_connect()
     try:
         rows = maintenance.delete_orphaned_files(con, older_than=older_than, dry_run=dry_run)

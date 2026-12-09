@@ -190,10 +190,13 @@ def delete_orphaned_files(
 
     :func:`cleanup_files` only removes files DuckLake scheduled for deletion; a file
     from a crashed or rolled-back write was never registered, so only this finds it.
-    ``older_than`` (default: one day ago) spares files a concurrent writer is still
-    producing -- on the shared lake those look orphaned until their commit lands.
+
+    ⚠️  A file an open transaction has written but not yet committed looks
+    orphaned too, and deleting it corrupts that commit. Run this only when no
+    writer is active on the lake. ``older_than`` (default: seven days ago) is a
+    second guard: it spares anything a plausible open transaction could own.
     """
-    cutoff = f"TIMESTAMP '{older_than}'" if older_than else "now() - INTERVAL 1 DAY"
+    cutoff = f"TIMESTAMP '{older_than}'" if older_than else "now() - INTERVAL 7 DAY"
     rows = con.execute(
         f"CALL ducklake_delete_orphaned_files('{LAKE}', older_than => {cutoff}, "
         f"dry_run => {_bool(dry_run)})"
