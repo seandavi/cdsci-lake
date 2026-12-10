@@ -144,9 +144,11 @@ CU_OPENALEX_LAKE_BACKEND=postgres uv run python -m cdsci.lake.transform \
    Workbench `ST`/`PR`, HuBMAP `HBM`, SenNet `SNT`, 4DN, LINCS `LDG-`, exRNA `EXR-`, and the
    DOI prefixes 10.35079, 10.60586, 10.26275, 10.21228). Joins to `omicidx` (same accession
    space) to link papers to data deposits.
-2. **`pmc.name_mention`**: resource, program and repository names (a 250-entry dictionary
+2. **`pmc.name_mention`**: resource, program and repository names (a 255-entry dictionary
    in the model: CFDE programs, NIH repositories, major consortia), one row per occurrence,
-   longest match, case-sensitive for ambiguous acronyms (TARGET, SPARC, HMP, LINCS, ...).
+   longest match, case-sensitive for ambiguous acronyms (SPARC, HMP, LINCS, ...). MIMIC and
+   TARGET match only in full forms (MIMIC-III/IV, `TARGET program`, the spelled-out names):
+   bare, they were the database / NCI program in 27 and 20 of 50 sampled mentions.
    Case removes only the cheapest false positives; consumers judge context.
 
 Both carry **anchors that survive a release reload** (W3C Web Annotation selectors, the
@@ -166,7 +168,7 @@ every regex is a string literal (a pattern from a column compiles per row: 35-15
 alternation prefilters the raw text, and only candidate passages are normalized and hashed.
 Full 2026-06 corpus (974M passages, a local zstd copy of the four columns, onclappc02, cold
 page cache): `accession_mention` 7.1 min, 1,778,632 rows in 348,109 papers; `name_mention`
-5.8 min, 13,899,465 rows in 1,980,168 papers. Over R2 expect the scan to be network-bound
+3.5 min, 13,845,840 rows in 1,971,520 papers. Over R2 expect the scan to be network-bound
 (about 25 min each, benchmark extrapolation).
 
 Planned, not built: **`pmc.software_mentions`** `(pmcid, url, host)`: URLs bucketed by host
