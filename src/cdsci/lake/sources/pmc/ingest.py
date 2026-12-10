@@ -24,6 +24,7 @@ each range replaces its articles in one snapshot and is recorded in
 
 from __future__ import annotations
 
+import functools
 import gzip
 import hashlib
 import json
@@ -97,7 +98,10 @@ def tar_to_ndjson(
     skipped = 0
     dupes = 0
     seen: set[str] = set()
-    opener = gzip.open if str(ndjson_path).endswith(".gz") else open
+    # compresslevel=1: gzip's default 9 was ~60% of a range's wall time (25 min
+    # per range in 2026-12); the file is a transient, read once.
+    opener = (functools.partial(gzip.open, compresslevel=1)
+              if str(ndjson_path).endswith(".gz") else open)
     with tarfile.open(tar_path, "r:gz") as tf, opener(ndjson_path, "wt") as out:
         for member in tf:
             if not member.isfile():
