@@ -128,20 +128,49 @@ and recomputable as extraction patterns improve (no re-download).
   passages are replaced. `source_range`/`tarball_md5` are NULL for 2026-06, which
   predates the manifest.
 
-## Planned mining layer (the use cases)
+## Mining layer
 
-Derived tables/views over `pmc.passages.text`. These are the reason the full
-corpus is loaded:
+Derived tables over `pmc.passages.text`, the reason the full corpus is loaded. Plain-SQL
+models (ADR-0021) in `transform/models/pmc/`:
 
-1. **`pmc.accession_mentions`** `(pmcid, accession, accession_type, passage_offset)`
-   — regex for GEO (`GSE/GSM/GPL`), SRA (`SRR/SRX/SRP/PRJNA`), BioSample (`SAMN`),
-   BioProject (`PRJNA/PRJEB/PRJDB`) ids. Joins to `omicidx` (same accession space)
-   to link papers ⇄ data deposits — the omicidx-adjacent FTS use case.
-2. **`pmc.software_mentions`** `(pmcid, url, host)` — extract URLs and bucket by host:
-   `github.com`, `bioconductor.org`, `cran.r-project.org`, `pypi.org`. Software in
-   the literature.
-3. **`pmc.cfde_mentions`** `(pmcid, project, url)` — CFDE project names / URLs, for
-   CFDE evaluation.
+```bash
+CU_OPENALEX_LAKE_BACKEND=postgres uv run python -m cdsci.lake.transform \
+    run pmc.accession_mention pmc.name_mention --if-stale
+```
+
+1. **`pmc.accession_mention`**: repository accessions and dataset DOIs, one row per
+   occurrence: GEO (`GSE`/`GSM`), SRA (`[SED]R[RPXS]`), BioProject (`PRJNA/PRJEB/PRJDB`),
+   BioSample (`SAMN/SAMEA/SAMD`), dbGaP (`phs`), and the CFDE portals' ids (Metabolomics
+   Workbench `ST`/`PR`, HuBMAP `HBM`, SenNet `SNT`, 4DN, LINCS `LDG-`, exRNA `EXR-`, and the
+   DOI prefixes 10.35079, 10.60586, 10.26275, 10.21228). Joins to `omicidx` (same accession
+   space) to link papers to data deposits.
+2. **`pmc.name_mention`**: resource, program and repository names (a 250-entry dictionary
+   in the model: CFDE programs, NIH repositories, major consortia), one row per occurrence,
+   longest match, case-sensitive for ambiguous acronyms (TARGET, SPARC, HMP, LINCS, ...).
+   Case removes only the cheapest false positives; consumers judge context.
+
+Both carry **anchors that survive a release reload** (W3C Web Annotation selectors, the
+standard Hypothesis uses; cfde-atlas-etl#106): `pmcid`, `section_type`, `passage_sha` (first
+16 hex of sha256 of the passage text, NFC-normalized, whitespace runs collapsed to one space,
+trimmed), `start_offset`/`end_offset` (TextPositionSelector, 0-based code points in that
+normalized text), `exact`/`prefix`/`suffix` (TextQuoteSelector, 32 code points of context),
+`sentence` (heuristic, evidence text) and `quote_sha` (sha256 of `exact`, 16 hex).
+`passage_index` is a hint, never a key. To re-anchor after a reload, find the passage by
+`(pmcid, passage_sha)`; if the text changed, search the article for `exact` with `prefix` and
+`suffix`; if not found, the mention is orphaned. The text columns are the article's text:
+republish them only where `pmc.documents.license` allows. Duplicate passages (#174) collapse
+on `(pmcid, passage text)`.
+
+Query shape matters more than the engine (cfde-atlas-etl `docs/reuse/text-engine-benchmark.md`):
+every regex is a string literal (a pattern from a column compiles per row: 35-150x slower), one
+alternation prefilters the raw text, and only candidate passages are normalized and hashed.
+Full 2026-06 corpus (974M passages, a local zstd copy of the four columns, onclappc02, cold
+page cache): `accession_mention` 7.1 min, 1,778,632 rows in 348,109 papers; `name_mention`
+5.8 min, 13,899,465 rows in 1,980,168 papers. Over R2 expect the scan to be network-bound
+(about 25 min each, benchmark extrapolation).
+
+Planned, not built: **`pmc.software_mentions`** `(pmcid, url, host)`: URLs bucketed by host
+(`github.com`, `bioconductor.org`, `cran.r-project.org`, `pypi.org`).
 
 Plus **full-text search**: DuckDB's `fts` extension over `pmc.passages.text` gives
 granular, section-aware search out of the box now that passages are first-class
