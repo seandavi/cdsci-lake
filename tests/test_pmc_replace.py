@@ -85,7 +85,7 @@ def test_replace_release(tmp_path: Path):
         assert out["documents"] == 1
         assert _keys(con, "documents") == [("PMC1790863", "r2", 1)]
         assert check_release(con, "r2") == {
-            "duplicate_documents": 0, "duplicate_passages": 0,
+            "duplicate_documents": 0, "duplicate_passages": 0, "invalid_pmcids": 0,
             "stale_documents": 0, "stale_passages": 0,
         }
         n_passages = con.execute("SELECT count(*) FROM lake.pmc.passages").fetchone()[0]
@@ -157,5 +157,31 @@ def test_bare_author_manuscript_ids_are_prefixed(tmp_path: Path):
         replace_range(con, _bronze(con, tmp_path, "r0", ["PMC13900"]), release="r3",
                       range_name=R0, bounds=range_bounds(R0, ALL))
         assert _keys(con, "documents") == [("PMC13900", "r3", 1), ("PMC3100000", "r2", 1)]
+    finally:
+        con.close()
+
+
+def test_unknown_document_id_falls_back_to_member_name(tmp_path: Path):
+    """PMC135XXXXX (October 2026) has every document id "unknown"; keyed on that,
+    30k articles collapsed into one. The member name carries the PMCID."""
+    tar = tmp_path / "t.tar.gz"
+    with tarfile.open(tar, "w:gz") as tf:
+        for name, pmcid in (("PMC13500019.xml", "unknown"), ("PMC13500061.xml", "unknown"),
+                            ("x.xml", "unknown")):
+            rec = json.loads(_lines()["PMC13900"])
+            rec["documents"][0]["id"] = pmcid
+            body = json.dumps(rec).encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tf.addfile(info, io.BytesIO(body))
+    unparsed: list[str] = []
+    assert tar_to_ndjson(tar, tmp_path / "t.ndjson", unparsed=unparsed) == 2
+    assert unparsed == ["x.xml"]  # no PMCID anywhere -> ingest() refuses the range
+    con = lake_connect(Settings(storage_base_uri=f"file://{tmp_path}"))
+    try:
+        raw = pmc.materialize_raw(con, tmp_path / "t.ndjson")
+        assert con.execute(f"SELECT pmcid FROM '{raw}' ORDER BY 1").fetchall() == [
+            ("PMC13500019",), ("PMC13500061",)
+        ]
     finally:
         con.close()

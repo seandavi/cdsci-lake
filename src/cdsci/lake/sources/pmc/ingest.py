@@ -58,6 +58,24 @@ def normalize_pmcid(pmcid: str) -> str:
     """
     return pmcid if pmcid.startswith("PMC") else f"PMC{pmcid}"
 
+
+_PMCID = re.compile(r"PMC\d+")
+
+
+def article_pmcid(doc_id: object, member_name: str) -> str | None:
+    """The article's PMCID: the BioC document id, else the tarball member's name.
+
+    The October 2026 release has ~200k documents whose id is the literal
+    ``"unknown"`` (all of ``PMC135XXXXX``); their member is still named
+    ``PMC13500019.xml``. None when neither names a PMCID.
+    """
+    if isinstance(doc_id, str) and doc_id:
+        pmcid = normalize_pmcid(doc_id)
+        if _PMCID.fullmatch(pmcid):
+            return pmcid
+    stem = normalize_pmcid(Path(member_name).name.removesuffix(".xml"))
+    return stem if _PMCID.fullmatch(stem) else None
+
 _DOC = "$.documents[0]"
 _P0 = f"{_DOC}.passages[0]"
 
@@ -89,14 +107,16 @@ def tar_to_ndjson(
     """Stream a BioC tarball → gzipped NDJSON (one compact BioC collection per line).
 
     Gzip keeps the transient extract ~4 GB/range instead of ~20 GB; DuckDB reads
-    ``.ndjson.gz`` directly. A member that isn't valid JSON or has no document id
-    is skipped rather than aborting the range; pass ``unparsed`` to collect those
+    ``.ndjson.gz`` directly. The article id is :func:`article_pmcid`, written back
+    into the record. A member that isn't valid JSON or has no PMCID is skipped
+    rather than aborting the range; pass ``unparsed`` to collect those
     members' names (``PMC123.xml``) so a replace can keep the old copy of them.
     Some tarballs list a member twice; the first copy of each PMCID wins.
     """
     n = 0
     skipped = 0
     dupes = 0
+    fixed = 0
     seen: set[str] = set()
     # compresslevel=1: gzip's default 9 was ~60% of a range's wall time (25 min
     # per range in 2026-12); the file is a transient, read once.
@@ -111,11 +131,15 @@ def tar_to_ndjson(
                 continue
             try:
                 obj = json.loads(fh.read())
-                pmcid = obj["documents"][0]["id"]
-                if not isinstance(pmcid, str) or not pmcid:
-                    raise ValueError("no document id")
-                pmcid = normalize_pmcid(pmcid)
-            except (ValueError, UnicodeDecodeError, KeyError, IndexError, TypeError):
+                doc = obj["documents"][0]
+                pmcid = article_pmcid(doc.get("id"), member.name)
+                if pmcid is None:
+                    raise ValueError("no PMCID in the document id or the member name")
+                if doc.get("id") != pmcid:
+                    fixed += 1
+                    doc["id"] = pmcid  # materialize_raw keys the bronze on this
+            except (ValueError, UnicodeDecodeError, KeyError, IndexError, TypeError,
+                    AttributeError):
                 skipped += 1
                 if unparsed is not None:
                     unparsed.append(Path(member.name).name)
@@ -126,8 +150,9 @@ def tar_to_ndjson(
             seen.add(pmcid)
             out.write(json.dumps(obj, separators=(",", ":")) + "\n")
             n += 1
-    _log.info("streamed {} → {} articles ({} malformed, {} duplicate pmcids skipped)",
-              tar_path.name, n, skipped, dupes)
+    _log.info("streamed {} → {} articles ({} malformed, {} duplicate pmcids skipped, "
+              "{} ids taken from the member name or prefixed)", tar_path.name, n, skipped,
+              dupes, fixed)
     return n
 
 
@@ -506,7 +531,9 @@ def check_release(con: duckdb.DuckDBPyConnection, release: str, *, schema: str =
     """Post-reload invariants; every count must be 0.
 
     Key uniqueness of ``documents`` (``pmcid``) and ``passages``
-    (``pmcid, passage_index``), and no rows left from another release.
+    (``pmcid, passage_index``), every ``pmcid`` a ``PMC<digits>`` (a placeholder
+    id such as ``"unknown"`` would collapse many articles into one), and no rows
+    left from another release.
     """
     docs, passages = f"{LAKE}.{schema}.{_DOCUMENTS}", f"{LAKE}.{schema}.{_PASSAGES}"
     rel = _sql_str(release)
@@ -515,6 +542,9 @@ def check_release(con: duckdb.DuckDBPyConnection, release: str, *, schema: str =
         "duplicate_documents": con.execute(dup.format(t=docs, k="pmcid")).fetchone()[0],
         "duplicate_passages": con.execute(
             dup.format(t=passages, k="pmcid, passage_index")
+        ).fetchone()[0],
+        "invalid_pmcids": con.execute(
+            f"SELECT count(*) FROM {docs} WHERE NOT regexp_full_match(pmcid, 'PMC[0-9]+')"
         ).fetchone()[0],
         "stale_documents": con.execute(
             f"SELECT count(*) FROM {docs} WHERE snapshot_version IS DISTINCT FROM {rel}"
