@@ -51,6 +51,13 @@ BioC-PMC gives author manuscripts their PMCID without the `PMC` prefix
 always `PMC<digits>`. The 2026-06 load stored ~840k of them bare, so joins on
 `PMC…` missed them.
 
+Some documents have the literal id `"unknown"` (in the October 2026 release,
+every article in `PMC135XXXXX` and thousands in other ranges). Their tarball
+member is still named `PMC<digits>.xml`, so the loader takes the PMCID from the
+member name and writes it back into the record. `check_release` fails on any
+`pmcid` that isn't `PMC<digits>`, since a placeholder id collapses many articles
+into one row.
+
 Some tarballs list the same article twice (the same member name, same size;
 up to ~31k per range in October 2026). `tar_to_ndjson` keeps the first copy. That was
 the source of the June 2026 duplicate keys (cdsci-lake#174).
