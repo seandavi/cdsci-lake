@@ -324,5 +324,5 @@ def test_repo_models_load_as_plain_sql_with_metadata_and_tests():
         assert not m.license.startswith("UNSPECIFIED"), target
         assert m.description != f"cdsci-lake transform model: {target}", target
         assert m.tests, target
-    assert sum(len(m.tests) for m in models.values()) == 46
+    assert sum(len(m.tests) for m in models.values()) == 52
     build_graph(models)  # parses, no cycles
