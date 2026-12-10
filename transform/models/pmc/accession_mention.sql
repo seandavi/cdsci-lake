@@ -45,6 +45,32 @@ hit AS (
            (list_sum(list_transform(gaps[1:i + 1], x -> length(x)))
              + coalesce(list_sum(list_transform(ms[1:i], x -> length(x))), 0))::BIGINT AS start_offset
     FROM passage, unnest(range(len(ms))) AS r(i)
+),
+typed AS (
+    SELECT *, start_offset + length(exact) AS end_offset,
+           CASE
+               WHEN exact LIKE 'GSE%' THEN 'geo_series'
+               WHEN exact LIKE 'GSM%' THEN 'geo_sample'
+               WHEN exact LIKE 'phs%' THEN 'dbgap_study'
+               WHEN regexp_matches(exact, '^[SED]RP') THEN 'sra_study'
+               WHEN regexp_matches(exact, '^[SED]RX') THEN 'sra_experiment'
+               WHEN regexp_matches(exact, '^[SED]RR') THEN 'sra_run'
+               WHEN regexp_matches(exact, '^[SED]RS') THEN 'sra_sample'
+               WHEN exact LIKE 'PRJ%' THEN 'bioproject'
+               WHEN exact LIKE 'SAM%' THEN 'biosample'
+               WHEN exact LIKE 'HBM%' THEN 'hubmap_dataset'
+               WHEN exact LIKE 'SNT%' THEN 'sennet_dataset'
+               WHEN exact LIKE 'ST%' THEN 'mw_study'
+               WHEN exact LIKE 'PR%' THEN 'mw_project'
+               WHEN exact LIKE '4DN%' THEN '4dn_accession'
+               WHEN exact LIKE 'LDG-%' THEN 'lincs_dataset'
+               WHEN exact LIKE 'EXR-%' THEN 'exrna_accession'
+               WHEN exact LIKE '10.35079/%' THEN 'doi_prefix_hubmap'
+               WHEN exact LIKE '10.60586/%' THEN 'doi_prefix_sennet'
+               WHEN exact LIKE '10.26275/%' THEN 'doi_prefix_pennsieve'
+               WHEN exact LIKE '10.21228/%' THEN 'doi_prefix_mw'
+           END AS accession_type
+    FROM hit
 )
 SELECT pmcid, passage_sha, passage_index, section_type, accession_type, exact AS accession,
        start_offset, end_offset, exact,
