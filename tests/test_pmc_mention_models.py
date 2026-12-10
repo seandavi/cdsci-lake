@@ -4,7 +4,9 @@ from pathlib import Path
 
 import duckdb
 
-MODEL = Path(__file__).resolve().parents[1] / "transform" / "models" / "pmc" / "accession_mention.sql"
+MODEL = (
+    Path(__file__).resolve().parents[1] / "transform" / "models" / "pmc" / "accession_mention.sql"
+)
 PASSAGES = """(SELECT * FROM (VALUES
     ('PMC1', 0, 'METHODS', 'Data are in GEO (GSE12345) and dbGaP phs000424.v8.p2; see ST001234.'),
     ('PMC1', 1, 'METHODS', 'Data are in GEO (GSE12345) and dbGaP phs000424.v8.p2; see ST001234.'),
