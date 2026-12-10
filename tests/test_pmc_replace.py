@@ -138,3 +138,24 @@ def test_replace_keeps_unparsed_members(tmp_path: Path):
         assert _keys(con, "documents") == [("PMC13900", "r2", 1), ("PMC1790863", "r1", 1)]
     finally:
         con.close()
+
+
+def test_bare_author_manuscript_ids_are_prefixed(tmp_path: Path):
+    """BioC-PMC ships author manuscripts as '10641257'; the lake keys them as
+    'PMC10641257', so they dedupe against the prefixed form and fall in the right
+    range interval (a bare id read as 'PMC'-stripped was 41257, range 1)."""
+    rec = json.loads(_lines()["PMC1790863"])
+    rec["documents"][0]["id"] = "3100000"
+    nd = tmp_path / "bare.ndjson"
+    nd.write_text(json.dumps(rec) + "\n")
+    con = lake_connect(Settings(storage_base_uri=f"file://{tmp_path}"))
+    try:
+        raw = pmc.materialize_raw(con, nd)
+        assert con.execute(f"SELECT pmcid FROM '{raw}'").fetchall() == [("PMC3100000",)]
+        replace_range(con, raw, release="r2", range_name=R30, bounds=range_bounds(R30, ALL))
+        # range 1 of a later release must not touch it: it lives in PMC030's interval.
+        replace_range(con, _bronze(con, tmp_path, "r0", ["PMC13900"]), release="r3",
+                      range_name=R0, bounds=range_bounds(R0, ALL))
+        assert _keys(con, "documents") == [("PMC13900", "r3", 1), ("PMC3100000", "r2", 1)]
+    finally:
+        con.close()

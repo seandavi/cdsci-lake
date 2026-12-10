@@ -46,8 +46,13 @@ older releases are gone from the FTP, so `pmc.release_manifest` records which
 articles (and which tarball, by MD5) each release had. Keep a range's bronze with
 `--keep-raw` when you need it.
 
+BioC-PMC gives author manuscripts their PMCID without the `PMC` prefix
+(`"id": "10641257"` is PMC10641257). The loader prefixes them, so `pmcid` is
+always `PMC<digits>`. The 2026-06 load stored ~840k of them bare, so joins on
+`PMC…` missed them.
+
 Some tarballs list the same article twice (the same member name, same size;
-12–348 per range in October 2026). `tar_to_ndjson` keeps the first copy. That was
+up to ~31k per range in October 2026). `tar_to_ndjson` keeps the first copy. That was
 the source of the June 2026 duplicate keys (cdsci-lake#174).
 
 **Bulk uses `append`, not `merge`.** The PMCID ranges are disjoint, so a MERGE's

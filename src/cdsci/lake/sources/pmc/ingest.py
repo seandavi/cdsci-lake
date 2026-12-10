@@ -46,7 +46,17 @@ _DOCUMENTS = "documents"
 _PASSAGES = "passages"
 _MANIFEST = "release_manifest"
 _RANGE = re.compile(r"PMC(\d+)XXXXX_")
-_PMC_NUM = "TRY_CAST(substr(pmcid, 4) AS BIGINT)"  # 'PMC1790863' -> 1790863
+_PMC_NUM = "TRY_CAST(substr(pmcid, 4) AS BIGINT)"  # 'PMC1790863' -> 1790863 (pmcid normalized)
+
+
+def normalize_pmcid(pmcid: str) -> str:
+    """``PMC``-prefixed form of a BioC document id.
+
+    BioC-PMC gives author manuscripts their PMCID without the prefix
+    (``'10641257'`` is PMC10641257); the 2026-06 load stored ~840k of them bare.
+    """
+    return pmcid if pmcid.startswith("PMC") else f"PMC{pmcid}"
+
 _DOC = "$.documents[0]"
 _P0 = f"{_DOC}.passages[0]"
 
@@ -100,6 +110,7 @@ def tar_to_ndjson(
                 pmcid = obj["documents"][0]["id"]
                 if not isinstance(pmcid, str) or not pmcid:
                     raise ValueError("no document id")
+                pmcid = normalize_pmcid(pmcid)
             except (ValueError, UnicodeDecodeError, KeyError, IndexError, TypeError):
                 skipped += 1
                 if unparsed is not None:
@@ -117,7 +128,11 @@ def tar_to_ndjson(
 
 
 def materialize_raw(con: duckdb.DuckDBPyConnection, ndjson: Path | str) -> Path:
-    """Bronze: compact Parquet ``(pmcid, record)`` from the NDJSON extract."""
+    """Bronze: compact Parquet ``(pmcid, record)`` from the NDJSON extract.
+
+    ``pmcid`` is always ``PMC``-prefixed (:func:`normalize_pmcid`); ``record`` is
+    the collection as published.
+    """
     ndjson = Path(ndjson)
     base = ndjson.name
     for suffix in (".ndjson.gz", ".ndjson", ".gz"):
@@ -128,7 +143,9 @@ def materialize_raw(con: duckdb.DuckDBPyConnection, ndjson: Path | str) -> Path:
     con.execute(
         f"""
         COPY (
-            SELECT json_extract_string(json, '{_DOC}.id') AS pmcid,
+            SELECT CASE WHEN json_extract_string(json, '{_DOC}.id') LIKE 'PMC%'
+                        THEN json_extract_string(json, '{_DOC}.id')
+                        ELSE 'PMC' || json_extract_string(json, '{_DOC}.id') END AS pmcid,
                    CAST(json AS VARCHAR) AS record
             FROM read_json_objects('{ndjson}')
             WHERE json_extract_string(json, '{_DOC}.id') IS NOT NULL
@@ -580,7 +597,7 @@ def ingest(
                     n_files = tar_to_ndjson(tar, ndjson, unparsed=unparsed)
                     raw = materialize_raw(con, ndjson)
                     if replace:
-                        keep = [m.removesuffix(".xml") for m in unparsed]
+                        keep = [normalize_pmcid(m.removesuffix(".xml")) for m in unparsed]
                         if any(not re.fullmatch(r"PMC\d+", k) for k in keep):
                             raise RuntimeError(f"{filename}: unparsed members {unparsed} don't "
                                                "name a PMCID; can't tell which rows to keep")
