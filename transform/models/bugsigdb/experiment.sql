@@ -9,9 +9,9 @@
 -- (e.g. `bsdb:41077329/9/2`), so `experiment_id` reconstructs the middle segment
 -- (`41077329/9`) directly from `experiment`'s trailing digits.
 --
--- Column set verified empirically: every column below is constant within
--- (study, experiment) but varies across experiments within the same study --
--- see study.sql (constant within study) / signature.sql (varies even within
+-- Column set verified empirically (full v1.4.0 export): every column below is
+-- constant within (study, experiment) but varies across experiments within the
+-- same study -- see study.sql (constant within study) / signature.sql (varies even within
 -- an experiment) for the other two tiers.
 SELECT
     study AS study_id,

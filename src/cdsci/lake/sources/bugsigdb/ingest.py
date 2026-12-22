@@ -3,8 +3,8 @@
 BugSigDB is manually curated microbial signatures: per publication, a contrast
 between two groups of subjects, and the taxa differentially abundant in one of
 them. ``full_dump.csv`` is the canonical export, flattened across study,
-experiment and signature — ~7,400 rows, one file, none of the streaming
-machinery the larger sources need.
+experiment and signature — ~12,000 rows as of v1.4.0, one file, none of
+the streaming machinery the larger sources need.
 
 **Versioned by release tag, not retrieval date.** The exports repo re-renders
 from bugsigdb.org every hour, so ``devel`` is a moving target; the tagged
