@@ -5,7 +5,7 @@
 -- lake.bugsigdb.signatures' two nested member-list columns into one row per
 -- signature member. `metaphlan_taxon_names` (comma-separated) and
 -- `ncbi_taxonomy_ids` (semicolon-separated) are positionally matched --
--- verified against the full v1.3.1 export: 0 rows where the two lists differ
+-- verified against the full v1.4.0 export: 0 rows where the two lists differ
 -- in length. Each element is itself a `|`-separated lineage
 -- (`k__..|p__..|..|s__Species name`, taxids in the same rank order); only the
 -- leaf (most specific asserted rank) is split out here, the full lineage is
