@@ -200,6 +200,10 @@ SOURCES: tuple[Source, ...] = (
     # the public API (issue #56 -- see sources/orcid/ingest.py for the numbers).
     Source("orcid", "orcid", "ORCID: canonical researcher identity (names + affiliations), "
            "scoped to requested iDs", "on-demand", "orcid-public-api", "cc0"),
+    Source("sra_stat", "sra_stat", "SRA STAT: NCBI's k-mer taxon counts for every SRA run",
+           "daily", "ncbi-s3", "us-public-domain"),
+    Source("sandpiper", "sandpiper", "Sandpiper: SingleM community profiles of public "
+           "metagenomes, on GTDB and GlobDB", "on-release", "zenodo", "cc-by-4.0"),
 )
 
 

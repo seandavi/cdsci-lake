@@ -317,6 +317,8 @@ class Settings(BaseSettings):
     # (`v2.11`) is the release's own tag — so unlike the rolling sources above,
     # the snapshot is tagged by the dump, not the pull date (issue #57).
     ror_zenodo_concept_record: str = "6347574"
+    # Sandpiper (SingleM profiles): the Zenodo concept record, which resolves to the newest release.
+    sandpiper_zenodo_concept_record: str = "10547493"
 
     # ORCID — the unauthenticated public API, deliberately *not* the annual bulk
     # Public Data File (~863 GB of one-XML-per-record; see
