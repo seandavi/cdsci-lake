@@ -236,13 +236,20 @@ def test_upsert_fills_an_empty_slice_without_duplicating_the_rest(lake_settings:
         upsert(con, "lake.main.f", "SELECT * FROM (VALUES (1,'a'),(2,'b')) v(id,val)", key="id")
         # Columns in another order, as MERGE's INSERT * would take them by name.
         high = "SELECT * FROM (VALUES ('x',10),('y',11)) v(val,id)"
-        assert upsert(con, "lake.main.f", high, key="id", prune="id >= 10") == 4
+        assert upsert(con, "lake.main.f", high, key="id", prune="id >= 10",
+                      prune_by_key=True) == 4
         assert con.execute(rows).fetchall() == [(1, "a"), (2, "b"), (10, "x"), (11, "y")]
 
         stray = "SELECT * FROM (VALUES (1,'A'),(20,'z')) v(id,val)"
-        assert upsert(con, "lake.main.f", stray, key="id", prune="id >= 20") == 5
+        assert upsert(con, "lake.main.f", stray, key="id", prune="id >= 20",
+                      prune_by_key=True) == 5
         assert con.execute(rows).fetchall() == [
             (1, "A"), (2, "b"), (10, "x"), (11, "y"), (20, "z")]
+
+        # Without the promise it is always a MERGE: 2 moves into the empty slice val = 'new'.
+        moved = "SELECT * FROM (VALUES (2,'new')) v(id,val)"
+        assert upsert(con, "lake.main.f", moved, key="id", prune="val = 'new'") == 5
+        assert con.execute("SELECT val FROM lake.main.f WHERE id = 2").fetchall() == [("new",)]
     finally:
         con.close()
 

@@ -192,13 +192,13 @@ def land(
 
     target = f"{lake}.taxon_count"
     if not _exists(con, target):  # here, not in upsert, so that every insert is sorted
-        con.execute("BEGIN")
-        con.execute(
-            f"CREATE TABLE {target} (acc VARCHAR, tax_id INTEGER, label_no UTINYINT, "
-            "total_count BIGINT, self_count BIGINT, ilevel UTINYINT, ileft INTEGER, iright INTEGER)"
-        )
-        con.execute(f"ALTER TABLE {target} SET SORTED BY (acc, ileft, ilevel)")
-        con.execute("COMMIT")
+        with ops.active_run().attribute("create taxon_count"):
+            con.execute(
+                f"CREATE TABLE {target} (acc VARCHAR, tax_id INTEGER, label_no UTINYINT, "
+                "total_count BIGINT, self_count BIGINT, ilevel UTINYINT, ileft INTEGER, "
+                "iright INTEGER)"
+            )
+            con.execute(f"ALTER TABLE {target} SET SORTED BY (acc, ileft, ilevel)")
     for i in range(len(cuts) + 1):
         where = (
             " AND ".join(
@@ -213,7 +213,8 @@ def land(
             if files.exists()
             else f"SELECT * FROM {lake}.taxon_count WHERE false"
         )
-        rows["taxon_count"] = upsert(con, target, select, ["acc", "tax_id"], prune=where)
+        rows["taxon_count"] = upsert(con, target, select, ["acc", "tax_id"], prune=where,
+                                     prune_by_key=True)
         _log.info("taxon_count {}/{}: {:,} rows", i + 1, len(cuts) + 1, rows["taxon_count"])
 
     want = con.execute(

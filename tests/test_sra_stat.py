@@ -81,6 +81,11 @@ def _same(con, root: Path) -> None:
 
 def test_every_row_lands_once_whatever_the_shard_count(con, tmp_path: Path):
     root = _snapshot(tmp_path / "2026-01-01")
+    _land(con, root, shards=1)
+    # Each snapshot the load made says which run made it.
+    authors = con.execute("SELECT author FROM lake.snapshots() ORDER BY snapshot_id").fetchall()
+    # The first is the empty lake, the last the table comment that ops.run adds.
+    assert authors[1:-1] == [("cdsci:sra_stat",)] * 5
     for shards in (1, 7):
         rows = _land(con, root, shards=shards)
         assert rows == {"taxon": 3, "run": 40, "taxon_label": 4, "taxon_count": 121}

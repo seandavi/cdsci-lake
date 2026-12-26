@@ -278,6 +278,7 @@ def upsert(
     *,
     exclude_change_cols: list[str] | None = None,
     prune: str | None = None,
+    prune_by_key: bool = False,
 ) -> int:
     """MERGE the rows of ``source_sql`` into ``target`` on ``key``; return row count.
 
@@ -318,9 +319,11 @@ def upsert(
     (header-only file, broken filter) would otherwise prune the whole slice. An
     empty load over an empty slice (a small dump's empty hash shard) is a no-op.
 
-    A slice that holds no rows yet is filled with a plain INSERT, the same result as the
-    MERGE without its join against the rest of the target. That is what makes a first load
-    in many slices affordable (``sra_stat``: 128 slices of a 19-billion-row table).
+    ``prune_by_key`` is the caller's promise that ``prune`` is deterministic and uses only
+    key columns, so a key can't be outside the slice in the target and inside it in the load.
+    A slice that holds no rows yet is then filled with a plain INSERT: the MERGE's result
+    without its join against the rest of the target. That is what makes a first load in many
+    slices affordable (``sra_stat``: 128 slices of a 19-billion-row table).
     """
     from . import ops  # local import avoids a connect<->ops circular dependency
     from .log import logger  # local: log imports publish.release (cycle risk)
@@ -362,7 +365,7 @@ def upsert(
             # table above, because readers expect it to exist.
             return con.execute(f"SELECT count(*) FROM {target}").fetchone()[0]
 
-        if prune is not None and not con.execute(
+        if prune is not None and prune_by_key and not con.execute(
             f"SELECT 1 FROM {target} WHERE ({prune}) LIMIT 1").fetchone() and not con.execute(
             f"SELECT 1 FROM _cri_stage WHERE ({prune}) IS NOT TRUE LIMIT 1").fetchone():
             con.execute(f"INSERT INTO {target} BY NAME SELECT * FROM _cri_stage")
