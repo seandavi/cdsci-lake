@@ -387,6 +387,36 @@ def upsert(
     return con.execute(f"SELECT count(*) FROM {target}").fetchone()[0]
 
 
+def replace_rows(
+    con: duckdb.DuckDBPyConnection, target: str, source_sql: str, sort: str, where: str = "true"
+) -> int:
+    """Replace the rows of ``target`` matching ``where`` with ``source_sql``; return the new ones.
+
+    For whole-snapshot sources too large to ``MERGE``, or whose values all change between
+    releases (:func:`upsert` is the default). One transaction: readers see the old rows or
+    the new ones, attributed to the active :func:`cdsci.lake.ops.run`. Unlike ``upsert``,
+    repeating it writes a snapshot even if nothing changed. ``target`` is created on first
+    use, sorted by ``sort`` within each insert. ``source_sql`` must return only rows that
+    match ``where``, or repeating the call duplicates them.
+    """
+    from . import ops  # local import avoids a connect<->ops circular dependency
+
+    catalog, schema, table = target.split(".")
+    con.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
+    if not con.execute(
+        "SELECT 1 FROM duckdb_tables() WHERE database_name = ? AND schema_name = ? "
+        "AND table_name = ?", [catalog, schema, table],
+    ).fetchone():
+        con.execute(f"CREATE TABLE {target} AS SELECT * FROM ({source_sql}) WHERE false")
+        con.execute(f"ALTER TABLE {target} SET SORTED BY ({sort})")
+    run = ops.active_run()
+    if run is None:
+        raise RuntimeError("replace_rows needs an active ops.run")
+    with run.attribute(f"{table} {where}"):
+        con.execute(f"DELETE FROM {target} WHERE {where}")
+        return con.execute(f"INSERT INTO {target} {source_sql}").fetchone()[0]
+
+
 def table_exists(con: duckdb.DuckDBPyConnection, table: str) -> bool:
     """True if ``lake.<table>`` exists in the attached catalog."""
     rows = con.execute(
