@@ -55,6 +55,20 @@ def _land(con, root: Path, **kw) -> dict:
         return land(con, root, **kw)
 
 
+def _die_at(monkeypatch, n: int) -> None:
+    """Make the ``n``-th write of the load fail."""
+    module = sys.modules["cdsci.lake.sources.sra_stat.ingest"]
+    real, calls = module.upsert, []
+
+    def dies(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == n:
+            raise RuntimeError("killed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "upsert", dies)
+
+
 def _same(con, root: Path) -> None:
     cols = "acc, tax_id, name, rank, total_count, self_count, ilevel, ileft, iright"
     upstream = f"SELECT {cols} FROM '{root}/tax_analysis/*.parquet'"
@@ -84,22 +98,65 @@ def test_a_new_snapshot_replaces_the_old_one(con, tmp_path: Path):
     _same(con, newer)
 
 
+def test_an_unchanged_reload_writes_nothing(con, tmp_path: Path):
+    root = _snapshot(tmp_path / "2026-01-01")
+    _land(con, root, shards=5)
+    before = con.execute("SELECT max(snapshot_id) FROM lake.snapshots()").fetchone()
+    _land(con, root, shards=5)
+    assert con.execute("SELECT max(snapshot_id) FROM lake.snapshots()").fetchone() == before
+
+
+def test_names_stay_right_when_a_refresh_stops_halfway(con, tmp_path: Path, monkeypatch):
+    """Every phylum but one is 'Bacillota' in the new snapshot, plus a third name, so counting
+    labels afresh would number them differently. Ranges not reloaded keep the old names."""
+    old = _snapshot(tmp_path / "2026-01-01")
+    _land(con, old, shards=7)
+    new = _snapshot(
+        tmp_path / "2026-02-01",
+        "UPDATE t SET name = 'Bacillota' WHERE tax_id = 1239 AND acc <> 'SRR138'; "
+        "UPDATE t SET name = 'Aaa' WHERE tax_id = 1239 AND acc = 'SRR139'",
+    )
+    _die_at(monkeypatch, 5)  # taxon, run, labels, one range, then stop
+    with pytest.raises(RuntimeError, match="killed"):
+        _land(con, new, shards=7)
+    monkeypatch.undo()
+    names = """SELECT acc, name FROM {} WHERE tax_id = 1239 ORDER BY acc"""
+    lake = dict(con.execute(names.format(
+        "lake.sra_stat.taxon_count JOIN lake.sra_stat.taxon_label USING (tax_id, label_no)"
+    )).fetchall())
+    was, now = (dict(con.execute(names.format(f"'{r}/tax_analysis/*.parquet'")).fetchall())
+                for r in (old, new))
+    assert len(lake) == 40 and all(lake[a] in (was[a], now[a]) for a in lake)
+    assert lake["SRR100"] == now["SRR100"] != was["SRR100"]  # reloaded
+    assert lake["SRR130"] == was["SRR130"] != now["SRR130"]  # not yet
+    assert _land(con, new, shards=7)["taxon_label"] == 5
+    _same(con, new)
+
+
 def test_an_interrupted_load_can_be_run_again(con, tmp_path: Path, monkeypatch):
     root = _snapshot(tmp_path / "2026-01-01")
-    module = sys.modules["cdsci.lake.sources.sra_stat.ingest"]
-    real, calls = module.replace_rows, []
-
-    def dies(con, target, *a):
-        calls.append(target)
-        if len(calls) == 6:  # the third range
-            raise RuntimeError("killed")
-        return real(con, target, *a)
-
-    monkeypatch.setattr(module, "replace_rows", dies)
+    _die_at(monkeypatch, 6)  # the third range
     with pytest.raises(RuntimeError, match="killed"):
         _land(con, root, shards=7)
     monkeypatch.undo()
     assert _land(con, root, shards=7)["taxon_count"] == 121
+    _same(con, root)
+
+
+def test_a_split_made_for_another_lake_is_not_reused(con, tmp_path: Path, monkeypatch):
+    """Its label numbers can differ: here the second lake already has a label for tax 1239."""
+    root = _snapshot(tmp_path / "2026-01-01")
+    other = lake_connect(Settings(storage_base_uri=f"file://{tmp_path}/dev", lake_backend="local"))
+    _die_at(monkeypatch, 5)
+    with pytest.raises(RuntimeError, match="killed"):
+        _land(other, root, shards=7)
+    monkeypatch.undo()
+    other.close()
+    assert (root / "split-7" / "DONE").exists()
+    con.execute("CREATE SCHEMA lake.sra_stat")
+    con.execute("""CREATE TABLE lake.sra_stat.taxon_label AS SELECT 1239::INTEGER AS tax_id,
+                   0::UTINYINT AS label_no, 'Older name' AS name, 'phylum' AS rank""")
+    _land(con, root, shards=7)
     _same(con, root)
 
 

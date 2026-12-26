@@ -17,9 +17,10 @@ Genome Biology 2021). NCBI publishes the result as Parquet on S3, rebuilt whole.
 Counts are k-mer matches, not abundances, and **old runs are not redone** when the database
 changes: compare taxa across runs only within one ``run.dbss_mtime``.
 
-Not ``upsert``: a snapshot replaces the tables. ``taxon_count`` is loaded in ``SHARDS``
-ranges of ``acc``, each its own transaction, so a load that stops can be run again; until it
-finishes, the ranges can be from two snapshots.
+Every table mirrors the snapshot (``upsert`` with ``prune``). ``taxon_count`` is loaded in
+``SHARDS`` ranges of ``acc``, each its own transaction, so a load that stops can be run again;
+until it finishes, the ranges can be from two snapshots. ``taxon_label`` only ever grows, and
+a label keeps its number, so rows not reloaded yet still have the right names.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ import httpx
 
 from ... import ops
 from ...config import Settings, get_settings
-from ...connect import LAKE, lake_connect, raw_dir, replace_rows
+from ...connect import LAKE, lake_connect, raw_dir, upsert
 from ...download import download
 from ...log import logger
 
@@ -99,6 +100,32 @@ def download_snapshot(settings: Settings | None = None) -> Path:
     return root
 
 
+def _exists(con: duckdb.DuckDBPyConnection, target: str) -> bool:
+    return bool(con.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_catalog = ? "
+        "AND table_schema = ? AND table_name = ?", target.split("."),
+    ).fetchone())
+
+
+def label_sql(known: str | None, src: str) -> str:
+    """Every (tax_id, name, rank) in ``src`` or ``known``, numbered per tax_id from 0, the
+    commonest first. One in ``known`` keeps its number; new ones follow the highest."""
+    new = f"SELECT tax_id, name, rank, count(*) AS n FROM {src} GROUP BY ALL"
+    if known is None:
+        known = "(SELECT 0 AS tax_id, 0 AS label_no, '' AS name, '' AS rank WHERE false)"
+    return f"""
+        SELECT tax_id, label_no::UTINYINT AS label_no, name, rank FROM {known}
+        UNION ALL
+        SELECT tax_id, (coalesce(top, -1) + row_number() OVER (
+                   PARTITION BY tax_id ORDER BY n DESC, name, rank))::UTINYINT, name, rank
+        FROM ({new}) f
+        LEFT JOIN (SELECT tax_id, max(label_no)::INTEGER AS top FROM {known} GROUP BY 1)
+             USING (tax_id)
+        WHERE NOT EXISTS (SELECT 1 FROM {known} k WHERE k.tax_id = f.tax_id
+                          AND k.name IS NOT DISTINCT FROM f.name
+                          AND k.rank IS NOT DISTINCT FROM f.rank)"""
+
+
 def bounds(con: duckdb.DuckDBPyConnection, shards: int) -> list[str]:
     """The first run of each shard after the first, splitting ``_run`` evenly."""
     return [
@@ -119,19 +146,19 @@ def land(
     lake = f"{LAKE}.{schema}"
     src = f"read_parquet('{root}/tax_analysis/*.parquet')"
     rows = {}
-    rows["taxon"] = replace_rows(
-        con, f"{lake}.taxon", f"SELECT * FROM '{root}/taxonomy/*.parquet'", "tax_id"
+    rows["taxon"] = upsert(
+        con, f"{lake}.taxon", f"SELECT * FROM '{root}/taxonomy/*.parquet'", "tax_id", prune="true"
     )
-    rows["run"] = replace_rows(
-        con, f"{lake}.run", f"SELECT * FROM '{root}/tax_analysis_info/*.parquet'", "acc"
+    rows["run"] = upsert(
+        con, f"{lake}.run", f"SELECT * FROM '{root}/tax_analysis_info/*.parquet'", "acc",
+        prune="true",
     )
 
-    con.execute(f"""CREATE OR REPLACE TEMP TABLE _label AS
-        SELECT tax_id,
-               (row_number() OVER (PARTITION BY tax_id ORDER BY n DESC, name, rank) - 1)::UTINYINT
-               AS label_no, name, rank, n AS n_rows
-        FROM (SELECT tax_id, name, rank, count(*) AS n FROM {src} GROUP BY ALL)""")
-    rows["taxon_label"] = replace_rows(con, f"{lake}.taxon_label", "SELECT * FROM _label", "tax_id")
+    known = f"{lake}.taxon_label" if _exists(con, f"{lake}.taxon_label") else None
+    con.execute(f"CREATE OR REPLACE TEMP TABLE _label AS {label_sql(known, src)}")
+    rows["taxon_label"] = upsert(
+        con, f"{lake}.taxon_label", "SELECT * FROM _label", ["tax_id", "label_no"]
+    )
 
     # Split into acc ranges on local disk in one pass, then load a range at a time. A run
     # that `run` doesn't have yet gets its range from the bounds.
@@ -147,7 +174,10 @@ def land(
         f"SELECT acc, {shard_of.format('acc')} AS shard FROM _run"
     )
     split = root / f"split-{shards}"
-    if not (split / "DONE").exists():
+    # A split left by a load that stopped is reused only if its label numbers are this lake's.
+    done, labels = split / "DONE", str(con.execute(
+        "SELECT sum(hash(tax_id, label_no, name, rank)) FROM _label").fetchone()[0])
+    if not (done.exists() and done.read_text() == labels):
         shutil.rmtree(split, ignore_errors=True)
         con.execute(f"""COPY (
             SELECT c.acc, c.tax_id, l.label_no, c.total_count, c.self_count,
@@ -158,9 +188,17 @@ def land(
             JOIN _label l ON l.tax_id = c.tax_id AND l.name IS NOT DISTINCT FROM c.name
                          AND l.rank IS NOT DISTINCT FROM c.rank
         ) TO '{split}' (FORMAT parquet, COMPRESSION zstd, PARTITION_BY (shard))""")
-        (split / "DONE").touch()
+        done.write_text(labels)
 
-    rows["taxon_count"] = 0
+    target = f"{lake}.taxon_count"
+    if not _exists(con, target):  # here, not in upsert, so that every insert is sorted
+        con.execute("BEGIN")
+        con.execute(
+            f"CREATE TABLE {target} (acc VARCHAR, tax_id INTEGER, label_no UTINYINT, "
+            "total_count BIGINT, self_count BIGINT, ilevel UTINYINT, ileft INTEGER, iright INTEGER)"
+        )
+        con.execute(f"ALTER TABLE {target} SET SORTED BY (acc, ileft, ilevel)")
+        con.execute("COMMIT")
     for i in range(len(cuts) + 1):
         where = (
             " AND ".join(
@@ -175,18 +213,15 @@ def land(
             if files.exists()
             else f"SELECT * FROM {lake}.taxon_count WHERE false"
         )
-        n = replace_rows(con, f"{lake}.taxon_count", select, "acc, ileft, ilevel", where)
-        rows["taxon_count"] += n
-        _log.info("taxon_count {}/{}: {:,} rows", i + 1, len(cuts) + 1, n)
+        rows["taxon_count"] = upsert(con, target, select, ["acc", "tax_id"], prune=where)
+        _log.info("taxon_count {}/{}: {:,} rows", i + 1, len(cuts) + 1, rows["taxon_count"])
 
     want = con.execute(
         f"SELECT sum(num_rows) FROM parquet_file_metadata('{root}/tax_analysis/*.parquet')"
     ).fetchone()[0]
-    have = con.execute(f"SELECT count(*) FROM {lake}.taxon_count").fetchone()[0]
-    if not want == have == rows["taxon_count"]:
+    if rows["taxon_count"] != want:
         raise RuntimeError(
-            f"taxon_count: snapshot has {want:,} rows, loaded {rows['taxon_count']:,}, "
-            f"table has {have:,}"
+            f"taxon_count: snapshot has {want:,} rows, table has {rows['taxon_count']:,}"
         )
     shutil.rmtree(split)
     return rows

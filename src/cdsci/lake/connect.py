@@ -317,6 +317,10 @@ def upsert(
     still holds rows raises ``ValueError`` before any write: an empty parse
     (header-only file, broken filter) would otherwise prune the whole slice. An
     empty load over an empty slice (a small dump's empty hash shard) is a no-op.
+
+    A slice that holds no rows yet is filled with a plain INSERT, the same result as the
+    MERGE without its join against the rest of the target. That is what makes a first load
+    in many slices affordable (``sra_stat``: 128 slices of a 19-billion-row table).
     """
     from . import ops  # local import avoids a connect<->ops circular dependency
     from .log import logger  # local: log imports publish.release (cycle risk)
@@ -358,6 +362,12 @@ def upsert(
             # table above, because readers expect it to exist.
             return con.execute(f"SELECT count(*) FROM {target}").fetchone()[0]
 
+        if prune is not None and not con.execute(
+            f"SELECT 1 FROM {target} WHERE ({prune}) LIMIT 1").fetchone() and not con.execute(
+            f"SELECT 1 FROM _cri_stage WHERE ({prune}) IS NOT TRUE LIMIT 1").fetchone():
+            con.execute(f"INSERT INTO {target} BY NAME SELECT * FROM _cri_stage")
+            return con.execute(f"SELECT count(*) FROM {target}").fetchone()[0]
+
         cols = [c[0] for c in con.execute("DESCRIBE _cri_stage").fetchall()]
         compare = [c for c in cols if c not in keys and c not in ignore]
         # IS NOT DISTINCT FROM, not `=`: a NULL key column is a real value here
@@ -385,36 +395,6 @@ def upsert(
                     "{} pruned {:,} row(s) missing from the new load", target, pruned
                 )
     return con.execute(f"SELECT count(*) FROM {target}").fetchone()[0]
-
-
-def replace_rows(
-    con: duckdb.DuckDBPyConnection, target: str, source_sql: str, sort: str, where: str = "true"
-) -> int:
-    """Replace the rows of ``target`` matching ``where`` with ``source_sql``; return the new ones.
-
-    For whole-snapshot sources too large to ``MERGE``, or whose values all change between
-    releases (:func:`upsert` is the default). One transaction: readers see the old rows or
-    the new ones, attributed to the active :func:`cdsci.lake.ops.run`. Unlike ``upsert``,
-    repeating it writes a snapshot even if nothing changed. ``target`` is created on first
-    use, sorted by ``sort`` within each insert. ``source_sql`` must return only rows that
-    match ``where``, or repeating the call duplicates them.
-    """
-    from . import ops  # local import avoids a connect<->ops circular dependency
-
-    catalog, schema, table = target.split(".")
-    con.execute(f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
-    if not con.execute(
-        "SELECT 1 FROM duckdb_tables() WHERE database_name = ? AND schema_name = ? "
-        "AND table_name = ?", [catalog, schema, table],
-    ).fetchone():
-        con.execute(f"CREATE TABLE {target} AS SELECT * FROM ({source_sql}) WHERE false")
-        con.execute(f"ALTER TABLE {target} SET SORTED BY ({sort})")
-    run = ops.active_run()
-    if run is None:
-        raise RuntimeError("replace_rows needs an active ops.run")
-    with run.attribute(f"{table} {where}"):
-        con.execute(f"DELETE FROM {target} WHERE {where}")
-        return con.execute(f"INSERT INTO {target} {source_sql}").fetchone()[0]
 
 
 def table_exists(con: duckdb.DuckDBPyConnection, table: str) -> bool:

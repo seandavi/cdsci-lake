@@ -10,7 +10,8 @@ Woodcroft et al., Nature Biotechnology 2025. One Zenodo record per release:
 * ``run_location`` — latitude, longitude, depth, temperature and date, parsed from metadata.
 
 ``kingfisher_metadata`` is downloaded but not loaded: it is BioSample attributes, which
-``omicidx`` has. Each release replaces the tables; ``snapshot_version`` is its version.
+``omicidx`` has. Every table mirrors the newest release;
+``snapshot_version`` is the release in which a row last changed.
 License: CC BY 4.0.
 """
 
@@ -23,7 +24,7 @@ import duckdb
 
 from ... import ops
 from ...config import Settings, get_settings
-from ...connect import LAKE, lake_connect, raw_dir, replace_rows
+from ...connect import LAKE, lake_connect, raw_dir, upsert
 from ...download import download, get_json
 
 _NULL = "nullstr = ''"
@@ -87,20 +88,21 @@ def land(
     """Load the release in ``root``; rows by table."""
     lake = f"{LAKE}.{schema}"
     stamp = f"'{version}' AS snapshot_version"
-    rows = {"profile": 0}
+    rows = {}
     for reference in ("gtdb", "globdb"):
         # Tab-separated, whatever the name says.
-        rows["profile"] += replace_rows(
+        rows["profile"] = upsert(
             con,
             f"{lake}.profile",
             f"""
             SELECT sample AS run, '{reference}' AS reference, taxonomy, coverage, {stamp}
             FROM read_csv('{_one(root, f"*.{reference}.csv.gz")}', delim = '\t', header = true,
                  quote = '', escape = '', columns = {_types(_PROFILE)})""",
-            "reference, run, taxonomy",
-            f"reference = '{reference}'",
+            ["run", "reference", "taxonomy"],
+            exclude_change_cols=["snapshot_version"],
+            prune=f"reference = '{reference}'",
         )
-    rows["run_summary"] = replace_rows(
+    rows["run_summary"] = upsert(
         con,
         f"{lake}.run_summary",
         f"""
@@ -108,8 +110,10 @@ def land(
         FROM read_csv('{_one(root, "*.per_acc_summary.csv.gz")}', header = true, {_NULL},
                       columns = {_types(_SUMMARY)})""",
         "run",
+        exclude_change_cols=["snapshot_version"],
+        prune="true",
     )
-    rows["run_location"] = replace_rows(
+    rows["run_location"] = upsert(
         con,
         f"{lake}.run_location",
         f"""
@@ -118,6 +122,8 @@ def land(
                       {_NULL},
                       columns = {_types(_LOCATION)})""",
         "run",
+        exclude_change_cols=["snapshot_version"],
+        prune="true",
     )
     return rows
 

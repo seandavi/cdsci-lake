@@ -49,9 +49,8 @@ def test_a_release_lands_and_the_next_replaces_it(tmp_path: Path):
                 rows = land(con, _release(tmp_path / version, globdb), version)
             assert rows == {"profile": n, "run_summary": 1, "run_location": 2}
             assert con.execute(
-                "SELECT count(*), any_value(snapshot_version), count(DISTINCT snapshot_version) "
-                "FROM lake.sandpiper.profile"
-            ).fetchone() == (n, version, 1)
+                "SELECT count(*), max(snapshot_version) FROM lake.sandpiper.profile"
+            ).fetchone() == (n, "2.1.0")  # the release a row last changed in
         assert con.execute(
             "SELECT run, taxonomy, coverage FROM lake.sandpiper.profile WHERE reference = 'gtdb' "
             "ORDER BY coverage"
