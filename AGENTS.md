@@ -79,8 +79,7 @@ The parent/coordinator retains sequencing, architecture, issue disposition, and 
 Before reporting a cdsci-lake code change complete, run the focused tests and then, when feasible:
 
 ```bash
-uv run ruff check src/ tests/
-uv run pytest -q
+just check   # uv sync --all-extras, ruff check src/ tests/, pytest -q: what CI runs
 ```
 
 Publication changes additionally run the `cdsci-publish` tests (`tests/test_cdsci_publish*.py`) and the relevant product concordance described in ADR-0027.
